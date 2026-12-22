@@ -63,6 +63,18 @@
       <div class="row row-top">
         <div class="col">
           <div class="invoice-number" id="invoiceNumber">Facture n°WAK-…</div>
+          <div class="color-picker only-quote" id="colorPicker">
+            <button type="button" class="btn btn-sm" id="colorToggle" aria-expanded="false" aria-controls="colorPanel">
+              <span class="color-swatch" id="colorSwatch"></span>Couleur du devis
+            </button>
+            <div class="color-panel hidden" id="colorPanel">
+              <div class="color-wheel" id="colorWheel"><span class="color-dot" id="colorDot"></span></div>
+              <label for="colorValue">Luminosité</label>
+              <input type="range" id="colorValue" min="10" max="100" />
+              <label for="colorHex">Code couleur</label>
+              <input type="text" id="colorHex" maxlength="7" spellcheck="false" />
+            </div>
+          </div>
         </div>
         <div class="col col-logo">
           <div class="logo-drop" id="logoDrop">
@@ -238,6 +250,7 @@
         </div>
         <div id="linesBody"></div>
         <button type="button" class="btn btn-add" id="addLine" aria-label="Ajouter une ligne">＋ Ajouter une ligne</button>
+        <p class="hint">Dans une description, appuyez sur Entrée pour ajouter des précisions sous le titre de la ligne.</p>
         <datalist id="unitList">
           <option value="jour(s)"></option><option value="heure(s)"></option><option value="forfait"></option>
           <option value="mois"></option><option value="unité(s)"></option>

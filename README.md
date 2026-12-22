@@ -34,6 +34,9 @@ préfixe et historique des devis et factures.
   l'unité. Elle figure dans un tableau séparé, hors total. L'étape « Options »
   de l'échéancier prévoit sa date de facturation ; les quantités réelles se
   saisissent sur la facture, sans compter dans le montant du devis.
+- Descriptions sur plusieurs lignes : la première sert de titre, les suivantes de précisions.
+- **Couleur du devis** : roue chromatique, luminosité ou code hexadécimal. Réglable
+  pour chaque devis ; la dernière couleur est reprise pour le suivant.
 - Pagination « numéro · Page 1/2 » en bas de chaque page.
 - **Lien devis ↔ factures** : *Historique → Factures* sur un devis permet de
   facturer chaque étape (facture pré‑remplie) ou de relier une facture existante ;

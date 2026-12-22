@@ -118,6 +118,8 @@ function cleanSnapshot(s, kind) {
     snapshot[f] = String(s[f] || "").trim().slice(0, 5000);
   });
   if (kind === "quote") {
+    // Couleur des encarts du PDF ; un devis sans couleur garde la présentation d'origine.
+    if (/^#[0-9a-f]{6}$/i.test(s.accent)) snapshot.accent = s.accent.toLowerCase();
     snapshot.milestones = cleanMilestones(s.milestones);
     if (snapshot.milestones.some((m) => m.type === "options") && !lines.some((l) => l.option)) {
       throw new HttpError(400, "L'échéancier prévoit des options, mais aucune ligne n'est en option");

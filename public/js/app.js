@@ -463,6 +463,7 @@
     savePrefs({
       mode: mode,
       terms: terms,
+      accent: accent,
       devise: $("devise").value,
       tvaNonApplicable: $("tvaNonApplicable").checked,
       issuerId: issuer.selectEl.value,
@@ -496,9 +497,11 @@
     var row = document.createElement("div");
     row.className = "line-row";
 
-    var desc = document.createElement("input");
-    desc.type = "text";
+    var desc = document.createElement("textarea");
+    desc.rows = 1;
+    desc.maxLength = 2000;
     desc.placeholder = "Description";
+    desc.setAttribute("aria-label", "Description");
     desc.value = data.description || "";
     desc.className = "desc-cell";
 
@@ -559,6 +562,12 @@
       recompute();
     });
 
+    // La zone s'agrandit avec le texte ; on peut aussi l'étirer à la main.
+    function growDesc() {
+      if (desc.scrollHeight > desc.clientHeight) desc.style.height = desc.scrollHeight + 2 + "px";
+    }
+    desc.addEventListener("input", growDesc);
+
     [desc, qty, pu, discount].forEach(function (el) {
       el.addEventListener("input", recompute);
     });
@@ -585,6 +594,7 @@
       };
     };
     $("linesBody").appendChild(row);
+    growDesc();
     recompute();
   }
 
@@ -921,6 +931,147 @@
   });
 
   // ---------------------------------------------------------------------------
+  // Couleur du devis
+  // ---------------------------------------------------------------------------
+  // Roue chromatique : l'angle donne la teinte, la distance au centre la
+  // saturation, le curseur la luminosité (modèle TSV).
+  var accent = "#1f4e79";
+  var hsv = { h: 0, s: 0, v: 1 };
+
+  function hexToRgb(hex) {
+    return [1, 3, 5].map(function (i) {
+      return parseInt(hex.slice(i, i + 2), 16);
+    });
+  }
+  function rgbToHex(rgb) {
+    return (
+      "#" +
+      rgb
+        .map(function (c) {
+          return Math.round(c).toString(16).padStart(2, "0");
+        })
+        .join("")
+    );
+  }
+  function hexToHsv(hex) {
+    var c = hexToRgb(hex).map(function (x) {
+      return x / 255;
+    });
+    var max = Math.max.apply(null, c);
+    var d = max - Math.min.apply(null, c);
+    var h = 0;
+    if (d) {
+      if (max === c[0]) h = ((c[1] - c[2]) / d + 6) % 6;
+      else if (max === c[1]) h = (c[2] - c[0]) / d + 2;
+      else h = (c[0] - c[1]) / d + 4;
+    }
+    return { h: h * 60, s: max ? d / max : 0, v: max };
+  }
+  function hsvToHex(c) {
+    return rgbToHex(
+      [5, 3, 1].map(function (n) {
+        var k = (n + c.h / 60) % 6;
+        return 255 * c.v * (1 - c.s * Math.max(0, Math.min(k, 4 - k, 1)));
+      })
+    );
+  }
+  function mix(hex, target, part) {
+    var b = hexToRgb(target);
+    return rgbToHex(
+      hexToRgb(hex).map(function (c, i) {
+        return c + (b[i] - c) * part;
+      })
+    );
+  }
+  function luminance(hex) {
+    var c = hexToRgb(hex).map(function (x) {
+      x /= 255;
+      return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  }
+  // Couleurs dérivées, lisibles quelle que soit la teinte choisie.
+  function makeTheme(hex) {
+    var ink = hex; // teinte pour du texte sur fond blanc : assombrie si trop claire
+    while (1.05 / (luminance(ink) + 0.05) < 4.5) ink = mix(ink, "#000000", 0.08);
+    var l = luminance(hex) + 0.05;
+    // Blanc dès que le contraste le permet, sinon texte foncé.
+    var white = 1.05 / l;
+    var on = white >= 3.3 ? "#ffffff" : "#1c1c1a";
+    return {
+      fill: hex,
+      on: on,
+      ink: ink,
+      tint: mix(hex, "#ffffff", 0.92),
+      rule: mix(hex, "#ffffff", 0.75),
+      soft: mix(hex, on, white >= 3.3 && white < 6 ? 0.95 : 0.8), // texte secondaire sur aplat
+    };
+  }
+
+  function renderAccent() {
+    $("colorSwatch").style.background = accent;
+    var a = (hsv.h * Math.PI) / 180;
+    $("colorDot").style.left = 50 + 50 * hsv.s * Math.sin(a) + "%";
+    $("colorDot").style.top = 50 - 50 * hsv.s * Math.cos(a) + "%";
+    $("colorDot").style.background = accent;
+    $("colorWheel").style.setProperty("--shade", 1 - hsv.v);
+    $("colorValue").value = Math.round(hsv.v * 100);
+    if (document.activeElement !== $("colorHex")) $("colorHex").value = accent;
+  }
+  function setAccent(hex) {
+    if (/^#[0-9a-f]{6}$/i.test(hex || "")) accent = hex.toLowerCase();
+    hsv = hexToHsv(accent);
+    renderAccent();
+  }
+  function pickAccent(change) {
+    hsv = Object.assign({}, hsv, change);
+    accent = hsvToHex(hsv);
+    renderAccent();
+  }
+  function pickOnWheel(e) {
+    var r = $("colorWheel").getBoundingClientRect();
+    var x = (e.clientX - r.left) / (r.width / 2) - 1;
+    var y = (e.clientY - r.top) / (r.height / 2) - 1;
+    pickAccent({ h: ((Math.atan2(x, -y) * 180) / Math.PI + 360) % 360, s: Math.min(1, Math.hypot(x, y)) });
+  }
+  $("colorWheel").addEventListener("pointerdown", function (e) {
+    e.preventDefault();
+    $("colorWheel").setPointerCapture(e.pointerId);
+    pickOnWheel(e);
+  });
+  $("colorWheel").addEventListener("pointermove", function (e) {
+    if ($("colorWheel").hasPointerCapture(e.pointerId)) pickOnWheel(e);
+  });
+  $("colorWheel").addEventListener("pointerup", persistSettings);
+  $("colorValue").addEventListener("input", function () {
+    pickAccent({ v: Number($("colorValue").value) / 100 });
+  });
+  $("colorValue").addEventListener("change", persistSettings);
+  $("colorHex").addEventListener("input", function () {
+    var v = $("colorHex").value.trim().replace(/^#?/, "#");
+    if (/^#[0-9a-f]{6}$/i.test(v)) setAccent(v);
+  });
+  $("colorHex").addEventListener("change", function () {
+    $("colorHex").value = accent; // saisie incomplète : on revient à la couleur active
+    persistSettings();
+  });
+  function toggleColorPanel(open) {
+    $("colorPanel").classList.toggle("hidden", !open);
+    $("colorToggle").setAttribute("aria-expanded", String(open));
+  }
+  $("colorToggle").addEventListener("click", function () {
+    toggleColorPanel($("colorPanel").classList.contains("hidden"));
+  });
+  document.addEventListener("pointerdown", function (e) {
+    if (!$("colorPicker").contains(e.target)) toggleColorPanel(false);
+  });
+  $("colorPicker").addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    toggleColorPanel(false);
+    $("colorToggle").focus();
+  });
+
+  // ---------------------------------------------------------------------------
   // Mode devis / facture
   // ---------------------------------------------------------------------------
   var mode = "invoice";
@@ -1063,6 +1214,7 @@
       });
     if (mode === "quote") {
       snap.milestones = getMilestones();
+      snap.accent = accent;
     } else if (linked) {
       // Le serveur réécrit ces deux champs à partir du devis réel.
       snap.quote = { number: linked.number, issueDate: linked.issue_date };
@@ -1101,6 +1253,15 @@
       return 5;
     },
   };
+
+  // Première ligne de la description, puis les précisions en plus petit.
+  function descNode(text, bold) {
+    var parts = normSpace(text || "").split("\n");
+    var rest = parts.slice(1).join("\n").trim();
+    var title = { text: parts[0], bold: !!bold };
+    if (!rest) return title;
+    return { stack: [title, { text: rest, fontSize: 9, color: "#555", margin: [0, 2, 0, 0] }] };
+  }
 
   function scheduleNodes(snap, money) {
     var ms = snap.milestones || [];
@@ -1165,7 +1326,7 @@
     var body = options.map(function (l) {
       // « participant(s) » → « participant » : le prix est donné pour une seule unité.
       var unit = (l.unit || "").replace(/\(s\)/g, "").trim();
-      var r = [{ text: l.description || "" }, cell(money(l.pu) + (unit ? " / " + unit : ""))];
+      var r = [descNode(l.description), cell(money(l.pu) + (unit ? " / " + unit : ""))];
       if (hasDiscount) r.push(cell(l.discount > 0 ? fmtPercent(l.discount) : ""));
       if (!noTva) r.push(cell(String(l.tva).replace(".", ",") + " %"));
       return r;
@@ -1286,9 +1447,507 @@
     };
   }
 
+  // ---------------------------------------------------------------------------
+  // Devis en couleur
+  // ---------------------------------------------------------------------------
+  var PAGE_W = 511; // largeur utile d'une page A4 avec 42 pt de marges
+  var RADIUS = 10;
+
+  function roundRect(w, h, color, r) {
+    return { type: "rect", x: 0, y: 0, w: w, h: h, r: r || RADIUS, color: color };
+  }
+
+  // Carte aux angles arrondis, de hauteur libre. pdfmake n'arrondit pas les
+  // tableaux : le fond est un tableau prolongé en haut et en bas par deux
+  // rectangles arrondis de même couleur.
+  function roundCard(node, fill, breakable) {
+    var cap = function (margin) {
+      return { canvas: [roundRect(PAGE_W, 2 * RADIUS, fill)], margin: margin };
+    };
+    var none = function () {
+      return 0;
+    };
+    var pad = function (n) {
+      return function () {
+        return n;
+      };
+    };
+    return {
+      unbreakable: !breakable,
+      stack: [
+        cap([0, 0, 0, 0]),
+        {
+          margin: [0, -RADIUS, 0, 0],
+          table: { widths: [PAGE_W - 40], body: [[node]] },
+          layout: {
+            fillColor: pad(fill),
+            hLineWidth: none,
+            vLineWidth: none,
+            paddingLeft: pad(20),
+            paddingRight: pad(20),
+            paddingTop: pad(8),
+            paddingBottom: pad(RADIUS),
+          },
+        },
+        cap([0, -RADIUS, 0, 0]),
+      ],
+    };
+  }
+
+  // Tableau aéré : petits intitulés, un filet fin entre les lignes.
+  // cols : { title, width, right, cell(item) }
+  function lightTable(cols, items, lineColor, headColor) {
+    var align = function (c, node) {
+      return c.right ? Object.assign({ alignment: "right", noWrap: true }, node) : node;
+    };
+    return {
+      table: {
+        headerRows: 1,
+        dontBreakRows: true,
+        widths: cols.map(function (c) {
+          return c.width;
+        }),
+        body: [
+          cols.map(function (c) {
+            return align(c, { text: c.title, fontSize: 8, color: headColor });
+          }),
+        ].concat(
+          items.map(function (it) {
+            return cols.map(function (c) {
+              return align(c, c.cell(it));
+            });
+          })
+        ),
+      },
+      layout: {
+        hLineWidth: function (i, node) {
+          return i === 0 || i === node.table.body.length ? 0 : 0.75;
+        },
+        vLineWidth: function () {
+          return 0;
+        },
+        hLineColor: function () {
+          return lineColor;
+        },
+        paddingLeft: function (i) {
+          return i === 0 ? 0 : 8;
+        },
+        paddingRight: function (i, node) {
+          return i === node.table.widths.length - 1 ? 0 : 8;
+        },
+        paddingTop: function (i) {
+          return i === 0 ? 0 : 8;
+        },
+        paddingBottom: function (i, node) {
+          return i === 0 ? 5 : i === node.table.body.length - 1 ? 0 : 7;
+        },
+      },
+    };
+  }
+
+  function buildColorQuote(snap, number) {
+    var theme = makeTheme(snap.accent);
+    var GRAY = "#6b6b68";
+    var LINE = "#e4e4e1";
+    var money = function (n) {
+      return fmtMoney(n, snap.currency);
+    };
+    var date = function (iso) {
+      var d = fromIsoDate(iso);
+      return d ? fmtDateLong(d) : "—";
+    };
+    var t = computeTotalsFrom(
+      snap.lines.map(function (l) {
+        return Object.assign({}, l);
+      }),
+      snap.noTva
+    );
+    var lines = t.lines.filter(function (l) {
+      return !l.option && (l.description || l.qty || l.pu);
+    });
+    var options = t.lines.filter(function (l) {
+      return l.option && (l.description || l.pu);
+    });
+    var rate = function (l) {
+      return { text: String(l.tva).replace(".", ",") + " %" };
+    };
+    var discounted = function (list) {
+      return list.some(function (l) {
+        return l.discount > 0;
+      });
+    };
+    var discountCol = {
+      title: "Remise",
+      width: 40,
+      right: true,
+      cell: function (l) {
+        return { text: l.discount > 0 ? fmtPercent(l.discount) : "" };
+      },
+    };
+    var tvaCol = { title: "TVA", width: 34, right: true, cell: rate };
+    var heading = function (text) {
+      return { text: text, fontSize: 13, bold: true, color: theme.ink, margin: [0, 0, 0, 10] };
+    };
+    var section = function (nodes, breakable) {
+      return { unbreakable: !breakable, margin: [0, 26, 0, 0], stack: nodes };
+    };
+
+    // Carte principale : objet, montant et dates clés.
+    var facts = [
+      ["Émis le", date(snap.issueDate)],
+      ["Valable jusqu'au", date(snap.dueDate)],
+    ];
+    if (snap.servicePeriod) facts.push(["Dates de la prestation", snap.servicePeriod]);
+    var hero = roundCard(
+      {
+        color: theme.on,
+        stack: [
+          {
+            columns: [
+              { width: "*", text: snap.subject || "Votre devis", fontSize: 21, bold: true, lineHeight: 1.1 },
+              {
+                width: "auto",
+                stack: [
+                  { text: t.noTva ? "Total" : "Total TTC", fontSize: 8, color: theme.soft, alignment: "right" },
+                  { text: money(t.total), fontSize: 21, bold: true, lineHeight: 1.1, alignment: "right", noWrap: true },
+                ],
+              },
+            ],
+            columnGap: 20,
+          },
+          {
+            margin: [0, 18, 0, 0],
+            columns: facts.map(function (f, i) {
+              return {
+                width: i < 2 ? 120 : "*",
+                stack: [
+                  { text: f[0], fontSize: 8, color: theme.soft },
+                  { text: f[1], margin: [0, 1, 0, 0] },
+                ],
+              };
+            }),
+          },
+        ],
+      },
+      theme.fill
+    );
+
+    var party = function (label, stack) {
+      return {
+        width: "*",
+        stack: [{ text: label, fontSize: 8, color: GRAY, margin: [0, 0, 0, 3] }].concat(stack),
+      };
+    };
+    var issuerStack = partyStackIssuer(snap.issuer).filter(function (n) {
+      return n.text !== " ";
+    });
+    var clientStack = partyStackClient(snap.client, "").slice(1);
+    if (clientStack.length) clientStack[0].bold = true;
+
+    var lineCols = [
+      {
+        title: "Prestation",
+        width: "*",
+        cell: function (l) {
+          return descNode(l.description, true);
+        },
+      },
+      {
+        title: "Quantité",
+        width: 66,
+        right: true,
+        cell: function (l) {
+          var q = normSpace(new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 3 }).format(l.qty));
+          // « jour(s) » s'accorde avec la quantité ; une unité longue peut passer à la ligne.
+          var unit = (l.unit || "").replace(/\(s\)/g, Math.abs(l.qty) >= 2 ? "s" : "");
+          return { text: q + (unit ? " " + unit : ""), noWrap: unit.length < 12 };
+        },
+      },
+      {
+        title: t.noTva ? "Prix unitaire" : "Prix unitaire HT",
+        width: 68,
+        right: true,
+        cell: function (l) {
+          return { text: money(l.pu) };
+        },
+      },
+    ].concat(discounted(lines) ? [discountCol] : [], t.noTva ? [] : [tvaCol], [
+      {
+        title: t.noTva ? "Montant" : "Montant HT",
+        width: 72,
+        right: true,
+        cell: function (l) {
+          return { text: money(l._amount), bold: true };
+        },
+      },
+    ]);
+
+    // Sous-totaux, puis total dans une pastille.
+    var sums = t.noTva
+      ? []
+      : [["Sous-total HT", money(t.subtotal)]].concat(
+          Object.keys(t.tvaByRate)
+            .sort(function (a, b) {
+              return b - a;
+            })
+            .map(function (r) {
+              return ["TVA " + r.replace(".", ",") + " %", money(t.tvaByRate[r])];
+            })
+        );
+    var PILL_W = 230;
+    var totals = {
+      unbreakable: true,
+      margin: [PAGE_W - PILL_W, 18, 0, 0],
+      stack: sums
+        .map(function (s) {
+          return {
+            columns: [{ text: s[0], color: GRAY }, { text: s[1], alignment: "right" }],
+            margin: [16, 0, 16, 4],
+          };
+        })
+        .concat([
+          { canvas: [roundRect(PILL_W, 38, theme.fill)], margin: [0, 4, 0, 0] },
+          {
+            columns: [
+              { text: t.noTva ? "Total" : "Total TTC", bold: true },
+              { text: money(t.total), bold: true, alignment: "right" },
+            ],
+            color: theme.on,
+            fontSize: 12,
+            margin: [16, -27, 16, 12],
+          },
+        ])
+        .concat(
+          t.noTva
+            ? [{ text: "TVA non applicable, art. 293 B du CGI", fontSize: 8, color: GRAY, alignment: "right", margin: [0, 4, 0, 0] }]
+            : []
+        ),
+    };
+
+    var content = [
+      {
+        columns: [
+          {
+            width: "*",
+            stack: [
+              { text: "Devis", fontSize: 26, bold: true, lineHeight: 1.1 },
+              { text: number, color: GRAY, margin: [0, 2, 0, 0] },
+            ],
+          },
+          Object.assign({ width: 170 }, logoNode(), { fit: [150, 60] }),
+        ],
+        margin: [0, 0, 0, 18],
+      },
+      hero,
+      {
+        columns: [party("De", issuerStack), party("Pour", clientStack)],
+        columnGap: 24,
+        margin: [0, 20, 0, 0],
+      },
+      { margin: [0, 24, 0, 0], stack: [lightTable(lineCols, lines, LINE, GRAY)] },
+      totals,
+    ];
+
+    if (options.length) {
+      var optionCols = [
+        {
+          title: "Description",
+          width: "*",
+          cell: function (l) {
+            return descNode(l.description, true);
+          },
+        },
+      ].concat(discounted(options) ? [discountCol] : [], t.noTva ? [] : [tvaCol], [
+        {
+          title: t.noTva ? "Prix unitaire" : "Prix unitaire HT",
+          width: 130,
+          right: true,
+          cell: function (l) {
+            // « participant(s) » → « participant » : le prix vaut pour une seule unité.
+            var unit = (l.unit || "").replace(/\(s\)/g, "").trim();
+            return { text: [{ text: money(l.pu), bold: true }, unit ? " / " + unit : ""] };
+          },
+        },
+      ]);
+      var long = options.length > 12;
+      content.push({
+        margin: [0, 20, 0, 0],
+        stack: [
+          roundCard(
+            {
+              stack: [
+                Object.assign(heading("Options et variables"), { margin: [0, 0, 0, 1] }),
+                {
+                  text: "Facturées selon les quantités réelles, non comprises dans le total.",
+                  fontSize: 9,
+                  color: "#555",
+                  margin: [0, 0, 0, 12],
+                },
+                lightTable(optionCols, options, theme.rule, "#555"),
+              ],
+            },
+            theme.tint,
+            long
+          ),
+        ],
+      });
+    }
+
+    var ms = snap.milestones;
+    if (ms.length) {
+      var labels = milestoneLabels(ms);
+      var steps = computeSchedule(ms, snap.lines, snap.noTva).items.map(function (it, i) {
+        return Object.assign({ label: labels[i], usage: it.m.type === "options" }, it);
+      });
+      content.push(
+        section([
+          heading("Échéancier de facturation"),
+          lightTable(
+            [
+              {
+                title: "Étape",
+                width: "*",
+                cell: function (s) {
+                  return { text: s.label, bold: true };
+                },
+              },
+              {
+                title: "Date de facturation",
+                width: 100,
+                cell: function (s) {
+                  return { text: date(s.m.date) };
+                },
+              },
+              {
+                title: "Part",
+                width: 44,
+                right: true,
+                cell: function (s) {
+                  return { text: s.usage ? "" : fmtPercent(s.percent) };
+                },
+              },
+            ].concat(
+              snap.noTva
+                ? []
+                : [
+                    {
+                      title: "Montant HT",
+                      width: 72,
+                      right: true,
+                      cell: function (s) {
+                        return { text: s.usage ? "" : money(s.ht) };
+                      },
+                    },
+                  ],
+              [
+                {
+                  title: snap.noTva ? "Montant" : "Montant TTC",
+                  width: 92,
+                  right: true,
+                  cell: function (s) {
+                    return s.usage ? { text: "Selon quantités", color: "#555" } : { text: money(s.ttc), bold: true };
+                  },
+                },
+              ]
+            ),
+            steps,
+            LINE,
+            GRAY
+          ),
+        ])
+      );
+    }
+
+    var terms = [
+      ["Délai de paiement", snap.paymentDelay],
+      ["Mode de paiement", snap.paymentMethod],
+      ["Non inclus", snap.exclusions],
+      ["Retard et escompte", snap.legalTerms],
+      ["Autres mentions", snap.mentions],
+    ].filter(function (r) {
+      return r[1];
+    });
+    if (terms.length) {
+      var length = terms.reduce(function (n, r) {
+        return n + r[1].length;
+      }, 0);
+      content.push(
+        section(
+          [heading("Conditions")].concat(
+            terms.map(function (r) {
+              return {
+                columns: [
+                  { width: 110, text: r[0], color: GRAY },
+                  { width: "*", text: normSpace(r[1]) },
+                ],
+                fontSize: 9,
+                margin: [0, 0, 0, 5],
+              };
+            })
+          ),
+          length > 2500
+        )
+      );
+    }
+
+    var field = function (label, last) {
+      return { text: label, fontSize: 9, color: "#555", margin: [0, 0, 0, last ? 0 : 16] };
+    };
+    content.push({
+      margin: [0, 26, 0, 0],
+      stack: [
+        roundCard(
+          {
+            columns: [
+              {
+                width: "*",
+                stack: [heading("Bon pour accord"), field("Nom et prénom"), field("Qualité"), field("Date", true)],
+              },
+              {
+                width: 240,
+                stack: [
+                  { canvas: [roundRect(240, 104, "#ffffff", 8)] },
+                  {
+                    text: "Mention « Bon pour accord », signature et cachet",
+                    fontSize: 8,
+                    color: GRAY,
+                    relativePosition: { x: 12, y: -94 },
+                  },
+                ],
+              },
+            ],
+          },
+          theme.tint
+        ),
+      ],
+    });
+
+    return {
+      pageSize: "A4",
+      pageMargins: [42, 40, 42, 54],
+      defaultStyle: { fontSize: 10, color: "#1c1c1a", lineHeight: 1.25 },
+      content: content,
+      footer: pageFooter(number),
+    };
+  }
+
+  function pageFooter(number) {
+    return function (page, pages) {
+      return {
+        text: number + " · Page " + page + "/" + pages,
+        alignment: "center",
+        fontSize: 8,
+        color: "#555",
+        margin: [42, 20, 42, 0],
+      };
+    };
+  }
+
   // Un devis archivé se reconnaît à son échéancier (éventuellement vide).
   function buildDocDefinition(snap, number) {
     var isQuote = Array.isArray(snap.milestones);
+    // Les devis émis avant l'ajout des couleurs gardent leur présentation.
+    if (isQuote && snap.accent) return buildColorQuote(snap, number);
     var t = computeTotalsFrom(
       snap.lines.map(function (l) {
         return Object.assign({}, l);
@@ -1331,7 +1990,7 @@
         new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 3 }).format(l.qty)
       );
       var r = [
-        { text: l.description || "" },
+        descNode(l.description),
         { text: qtyStr + (l.unit ? " " + l.unit : ""), alignment: "right" },
         { text: money(l.pu), alignment: "right" },
       ];
@@ -1344,6 +2003,8 @@
 
     var widths = tvaApplicable ? ["*", 34, 74, 44, 74] : ["*", 40, 90, 90];
     if (hasUnit) widths[1] = 58;
+    // « participant(s) » ne tient pas dans la largeur normale.
+    if (t.lines.some(function (l) { return (l.unit || "").length > 11; })) widths[1] = 72;
     if (hasDiscount) widths.splice(3, 0, 44);
 
     var info = [
@@ -1486,15 +2147,7 @@
     // Les factures émises avant l'ajout de la pagination (reconnaissables à
     // l'absence de conditions) gardent un PDF identique à l'original.
     if (snap.legalTerms !== undefined) {
-      dd.footer = function (page, pages) {
-        return {
-          text: number + " · Page " + page + "/" + pages,
-          alignment: "center",
-          fontSize: 8,
-          color: "#555",
-          margin: [42, 20, 42, 0],
-        };
-      };
+      dd.footer = pageFooter(number);
     }
     return dd;
   }
@@ -2328,6 +2981,7 @@
 
     var p = loadPrefs();
     if (p.devise) $("devise").value = p.devise;
+    setAccent(p.accent);
     $("tvaNonApplicable").checked = !!p.tvaNonApplicable;
 
     Object.keys(DEFAULT_TERMS).forEach(function (f) {
