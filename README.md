@@ -38,6 +38,9 @@ préfixe et historique des devis et factures.
 - **Couleur du devis** : roue chromatique, luminosité ou code hexadécimal. Réglable
   pour chaque devis ; la dernière couleur est reprise pour le suivant.
 - Pagination « numéro · Page 1/2 » en bas de chaque page.
+- **Modifier un devis** depuis l'historique : il garde son numéro et passe à la
+  version suivante (« · v2 »). Les versions précédentes restent téléchargeables.
+  Impossible dès qu'une facture est reliée au devis.
 - **Lien devis ↔ factures** : *Historique → Factures* sur un devis permet de
   facturer chaque étape (facture pré‑remplie) ou de relier une facture existante ;
   l'historique des factures permet de relier, déplacer ou détacher une facture.

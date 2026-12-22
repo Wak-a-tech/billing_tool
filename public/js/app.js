@@ -784,7 +784,8 @@
     });
   }
 
-  function addMilestone(type) {
+  // `saved` : étape d'un devis existant (son identifiant est conservé).
+  function addMilestone(type, saved) {
     var rows = msRows();
     var emission = parseDate($("dateEmission").value) || new Date();
     var data = {
@@ -794,6 +795,12 @@
       mode: { solde: "rest", options: "usage" }[type] || "percent",
       value: type === "solde" || type === "options" ? "" : 30,
     };
+    if (saved) {
+      data.id = saved.id;
+      data.date = fmtDateInput(fromIsoDate(saved.date));
+      data.mode = type === "options" ? "usage" : saved.mode;
+      data.value = saved.value || "";
+    }
 
     var row = document.createElement("div");
     row.className = "ms-row";
@@ -1106,11 +1113,21 @@
   }
   function currentInvoiceNumber() {
     var d = parseDate($("dateEmission").value) || new Date();
+    if (mode === "quote" && editing) return quoteNumber({ number: editing.number, version: editing.version + 1 });
     return mode === "quote"
       ? S.prefix + "-D-" + d.getFullYear() + "-" + pad4(S.nextQuoteSeq)
       : S.prefix + "-" + d.getFullYear() + "-" + pad4(S.nextSeq);
   }
+  // La version n'apparaît qu'à partir de la deuxième.
+  function quoteNumber(q) {
+    return q.number + (q.version > 1 ? " · v" + q.version : "");
+  }
+  function fileName(name, number) {
+    return name + "_" + number.replace(" · ", "-") + ".pdf";
+  }
   function renderInvoiceNumber() {
+    $("btnGenerate").textContent =
+      mode === "quote" && editing ? "Enregistrer la version " + (editing.version + 1) : "Générer";
     $("invoiceNumber").textContent = (mode === "quote" ? "Devis n°" : "Facture n°") + currentInvoiceNumber();
   }
 
@@ -1183,6 +1200,9 @@
     return { image: logoData.dataUrl, fit: [170, 80], alignment: "right" };
   }
 
+  var COMMON_TEXTS = ["subject", "servicePeriod", "paymentMethod", "legalTerms", "mentions"];
+  var QUOTE_TEXTS = COMMON_TEXTS.concat(["exclusions", "paymentDelay"]);
+
   // Tout ce qui figure sur le document. C'est aussi ce qui est archivé dans
   // l'historique pour pouvoir re-télécharger le PDF plus tard.
   function collectSnapshot() {
@@ -1207,9 +1227,7 @@
         };
       }),
     };
-    ["subject", "servicePeriod", "paymentMethod", "legalTerms", "mentions"]
-      .concat(mode === "quote" ? ["exclusions", "paymentDelay"] : [])
-      .forEach(function (f) {
+    (mode === "quote" ? QUOTE_TEXTS : COMMON_TEXTS).forEach(function (f) {
         snap[f] = $(f).value.trim();
       });
     if (mode === "quote") {
@@ -1217,7 +1235,7 @@
       snap.accent = accent;
     } else if (linked) {
       // Le serveur réécrit ces deux champs à partir du devis réel.
-      snap.quote = { number: linked.number, issueDate: linked.issue_date };
+      snap.quote = { number: quoteNumber(linked), issueDate: linked.issue_date };
       var m = linkedMilestone();
       if (m) snap.milestoneType = m.type;
     }
@@ -2269,14 +2287,19 @@
     if (!isQuote && linked) {
       body.quoteSeq = linked.seq;
       body.milestoneId = $("linkMilestone").value || null;
+      body.quoteVersion = linked.version;
     }
+    var edited = isQuote ? editing : null;
+    if (edited) body.version = edited.version;
     generating = true;
     $("btnGenerate").disabled = true;
-    postDocument(isQuote ? "quotes" : "invoices", body)
+    (edited ? api("PUT", "quotes/" + edited.seq, body) : postDocument(isQuote ? "quotes" : "invoices", body))
       .then(function (res) {
         if (!res) return; // dépassement du devis non confirmé
         archivedLines = linesKey(body.snapshot.lines);
-        if (isQuote) S.nextQuoteSeq = res.nextSeq;
+        if (isQuote) res.number = quoteNumber(res);
+        if (edited) stopEditing();
+        else if (isQuote) S.nextQuoteSeq = res.nextSeq;
         else S.nextSeq = res.nextSeq;
         renderInvoiceNumber();
         if (!isQuote) selectQuote(null);
@@ -2284,8 +2307,8 @@
         if (!$("historyPanel").classList.contains("hidden")) loadHistory();
         return pdfBlob(res.snapshot, res.number).then(
           function (blob) {
-            downloadBlob(blob, name + "_" + res.number + ".pdf");
-            toast(name + " " + res.number + (isQuote ? " généré." : " générée."));
+            downloadBlob(blob, fileName(name, res.number));
+            toast(name + " " + res.number + (edited ? " enregistré." : isQuote ? " généré." : " générée."));
           },
           function (e) {
             toast(
@@ -2327,7 +2350,7 @@
     return o;
   }
   function quoteLabel(q) {
-    return [q.number, q.client_name, q.subject].filter(Boolean).join(" — ");
+    return [quoteNumber(q), q.client_name, q.subject].filter(Boolean).join(" — ");
   }
   function fillQuoteSelect(sel, value) {
     sel.replaceChildren(option("", "— Aucun devis —"));
@@ -2418,7 +2441,7 @@
     var filled = lines.some(function (l) {
       return l.description || l.pu;
     });
-    return !filled || linesKey(lines) === archivedLines || confirm("Remplacer les lignes de la facture en cours ?");
+    return !filled || linesKey(lines) === archivedLines || confirm("Remplacer les lignes de la facture en cours ?" + (editing ? " La modification du devis sera abandonnée." : ""));
   }
 
   // Lignes de facture pour une échéance du devis relié :
@@ -2441,7 +2464,7 @@
       var item = computeSchedule(snap.milestones, snap.lines, snap.noTva).items[idx];
       var label =
         milestoneLabels(snap.milestones)[idx] +
-        " (" + fmtPercent(item.percent) + ") sur devis " + quote.number +
+        " (" + fmtPercent(item.percent) + ") sur devis " + quoteNumber(quote) +
         (snap.subject ? " — " + snap.subject : "");
       return Object.keys(item.shares)
         .filter(function (k) {
@@ -2470,6 +2493,7 @@
   }
 
   function fillFromQuote(optionsOnly) {
+    setEditing(null); // le formulaire ne contient plus le devis en cours de modification
     var snap = linked.snapshot;
     var m = optionsOnly ? { type: "options" } : linkedMilestone();
     issuer.load(snap.issuer);
@@ -2477,7 +2501,7 @@
     $("devise").value = snap.currency;
     $("tvaNonApplicable").checked = snap.noTva;
     applyTvaVisibility();
-    ["subject", "servicePeriod", "paymentMethod", "legalTerms", "mentions"].forEach(function (f) {
+    COMMON_TEXTS.forEach(function (f) {
       $(f).value = snap[f] || "";
     });
     // Une facture se date du jour où on l'émet, pas de la date prévue au devis.
@@ -2500,6 +2524,84 @@
       }
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Modification d'un devis
+  // ---------------------------------------------------------------------------
+  var editing = null; // { seq, number, version, prefs } du devis ouvert
+
+  function setEditing(q) {
+    editing = q;
+    $("editBanner").classList.toggle("hidden", !q);
+    if (q) {
+      $("editText").textContent =
+        "Vous modifiez le devis " + quoteNumber(q) + ". La version actuelle restera consultable dans l'historique.";
+    }
+    renderInvoiceNumber();
+  }
+
+  function editQuote(seq) {
+    var filled = collectSnapshot().lines.some(function (l) {
+      return l.description || l.pu;
+    });
+    if (filled && linesKey(collectSnapshot().lines) !== archivedLines && !confirm("Remplacer la saisie en cours par ce devis ?")) return;
+    api("GET", "quotes/" + seq)
+      .then(function (q) {
+        var snap = q.snapshot;
+        if (q.invoices.length) throw new Error("une facture est reliée à ce devis");
+        // Réglages habituels, à rétablir une fois la modification terminée.
+        var prefs = editing ? editing.prefs : loadPrefs();
+        setEditing({ seq: q.seq, number: q.number, version: q.version, prefs: prefs });
+        setMode("quote");
+        issuer.load(snap.issuer);
+        client.load(snap.client);
+        $("devise").value = snap.currency;
+        $("tvaNonApplicable").checked = snap.noTva;
+        applyTvaVisibility();
+        QUOTE_TEXTS.forEach(function (f) {
+          $(f).value = snap[f] || "";
+        });
+        setAccent(snap.accent);
+        $("dateEmission").value = fmtDateInput(fromIsoDate(snap.issueDate));
+        $("dateEcheance").value = fmtDateInput(fromIsoDate(snap.dueDate));
+        $("linesBody").replaceChildren();
+        $("msBody").replaceChildren();
+        snap.lines.forEach(function (l) {
+          addLine(Object.assign({}, l, l.option ? { qty: null } : {}));
+        });
+        snap.milestones.forEach(function (m) {
+          addMilestone(m.type, m);
+        });
+        archivedLines = linesKey(collectSnapshot().lines);
+        recompute();
+        $("invoiceForm").scrollIntoView({ behavior: "smooth" });
+      })
+      .catch(function (e) {
+        toast("Modification impossible : " + errMsg(e), "error");
+      });
+  }
+
+  // Formulaire vierge avec les réglages habituels : évite de générer par
+  // mégarde un second devis identique.
+  function stopEditing() {
+    var prefs = editing.prefs;
+    setEditing(null);
+    applyPrefs(prefs);
+    ["subject", "servicePeriod", "exclusions"].forEach(function (f) {
+      $(f).value = "";
+    });
+    resetDates();
+    $("msBody").replaceChildren();
+    $("linesBody").replaceChildren();
+    addLine();
+    archivedLines = null;
+    renderInvoiceNumber();
+    persistSettings();
+  }
+  $("editCancel").addEventListener("click", function () {
+    if (generating || !confirm("Abandonner la modification ? Le devis reste inchangé.")) return;
+    stopEditing();
+  });
 
   // Depuis l'historique des devis : ouvre une facture pré-remplie et reliée.
   function invoiceFromQuote(seq, milestoneId, optionsOnly) {
@@ -2570,7 +2672,7 @@
 
   function docRow(d, linkCell, buttons) {
     return el("tr", {}, [
-      el("td", { textContent: d.number }),
+      el("td", { textContent: quoteNumber(d) }),
       el("td", { textContent: shortDateFmt.format(fromIsoDate(d.issue_date)) }),
       el("td", { textContent: [d.client_name || "—", d.subject].filter(Boolean).join(" — ") }),
       el("td", { textContent: fmtMoney(d.total, d.currency), className: "num" }),
@@ -2662,6 +2764,10 @@
       ? fmtPercent(q.subtotal ? (q.invoiced / q.subtotal) * 100 : 0) +
         " (" + q.invoice_count + (q.invoice_count > 1 ? " factures)" : " facture)")
       : "—";
+    var edit = smallButton("Modifier", function () {
+      editQuote(q.seq);
+    }, q.invoice_count ? "Impossible : une facture est reliée à ce devis" : "Modifier ce devis");
+    edit.disabled = q.invoice_count > 0;
     var tr = docRow(q, state, [
       smallButton("PDF", function () {
         redownload("quotes", q.seq);
@@ -2670,6 +2776,8 @@
       smallButton("Factures", function () {
         toggleQuoteDetail(tr, q, invoices);
       }, "Facturer ce devis ou voir ses factures"),
+      " ",
+      edit,
     ]);
     return tr;
   }
@@ -2802,6 +2910,24 @@
         ])
       );
     }
+    if (quote.versions.length) {
+      nodes.push(el("h3", { textContent: "Versions précédentes" }));
+      nodes.push(
+        el("ul", {}, quote.versions.map(function (v) {
+          return el("li", {}, [
+            el("span", {
+              textContent:
+                "v" + v.version + " du " + shortDateFmt.format(fromIsoDate(v.issue_date)) +
+                ", par " + v.created_by.split("@")[0],
+            }),
+            el("span", { className: "num", textContent: fmtMoney(v.total, v.currency) }),
+            smallButton("PDF", function () {
+              redownload("quotes/" + quote.seq + "/versions", v.version);
+            }),
+          ]);
+        }))
+      );
+    }
     td.replaceChildren.apply(td, nodes);
   }
 
@@ -2809,8 +2935,10 @@
     if (!ensureReady()) return;
     api("GET", path + "/" + seq)
       .then(function (doc) {
-        return pdfBlob(doc.snapshot, doc.number).then(function (blob) {
-          downloadBlob(blob, (path === "quotes" ? "Devis_" : "Facture_") + doc.number + ".pdf");
+        var isQuote = path !== "invoices";
+        var number = quoteNumber(doc);
+        return pdfBlob(doc.snapshot, number).then(function (blob) {
+          downloadBlob(blob, fileName(isQuote ? "Devis" : "Facture", number));
         });
       })
       .catch(function (e) {
@@ -2975,11 +3103,25 @@
     attachDateMask($("dateEmission"));
     attachDateMask($("dateEcheance"));
 
+    resetDates();
+
+    var p = loadPrefs();
+    mode = p.mode === "quote" ? "quote" : "invoice"; // avant tout persistSettings()
+    applyState(st);
+    showLinked(null);
+    applyPrefs(p);
+    addLine();
+    setMode(mode);
+    document.body.classList.remove("loading");
+  }
+
+  function resetDates() {
     var today = new Date();
     $("dateEmission").value = fmtDateInput(today);
     $("dateEcheance").value = fmtDateInput(addMonths(today, 1));
+  }
 
-    var p = loadPrefs();
+  function applyPrefs(p) {
     if (p.devise) $("devise").value = p.devise;
     setAccent(p.accent);
     $("tvaNonApplicable").checked = !!p.tvaNonApplicable;
@@ -2988,18 +3130,13 @@
       $(f).value = p.terms && p.terms[f] != null ? p.terms[f] : DEFAULT_TERMS[f];
     });
 
-    mode = p.mode === "quote" ? "quote" : "invoice"; // avant tout persistSettings()
-    applyState(st);
-    showLinked(null);
     issuer.refreshOptions(p.issuerId || "");
     client.refreshOptions(p.clientId || "");
-    if (issuer.selectEl.value) issuer.selectEl.dispatchEvent(new Event("change"));
-    if (client.selectEl.value) client.selectEl.dispatchEvent(new Event("change"));
-
+    [issuer, client].forEach(function (party) {
+      if (party.selectEl.value) party.selectEl.dispatchEvent(new Event("change"));
+      else party.writeForm(party === issuer ? { pays: "France" } : null);
+    });
     applyTvaVisibility();
-    addLine();
-    setMode(mode);
-    document.body.classList.remove("loading");
   }
 
   api("GET", "state")

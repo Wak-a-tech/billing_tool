@@ -82,8 +82,11 @@ body.loading .sheet > form, body.loading .settings-card, body.loading .history-c
 .history td { padding: 7px 10px; border-bottom: 1px solid rgba(0, 0, 0, 0.06); white-space: nowrap; }
 .history td:nth-child(3) { white-space: normal; }
 .history .num { text-align: right; }
-.history td:last-child { text-align: right; }
-.history tr.detail > td { white-space: normal; text-align: left; background: rgba(255, 255, 255, 0.6); padding: 14px 16px; }
+.history td:last-child { text-align: right; white-space: normal; line-height: 2.6; }
+.history td:last-child .btn { white-space: nowrap; line-height: normal; }
+.history td:nth-child(5) { white-space: normal; }
+.history .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.history tr.detail > td { white-space: normal; line-height: inherit; text-align: left; background: rgba(255, 255, 255, 0.6); padding: 14px 16px; }
 .history tr.detail h3 { font-size: 13px; margin: 12px 0 4px; }
 .history tr.detail h3:first-child { margin-top: 0; }
 .history tr.detail ul { list-style: none; margin: 0; padding: 0; }
@@ -156,6 +159,13 @@ code { background: rgba(0,0,0,0.06); padding: 1px 5px; border-radius: 4px; }
 
 .checkbox { display: flex; align-items: center; gap: 8px; text-transform: none; letter-spacing: 0; cursor: pointer; }
 .checkbox input { width: 16px; height: 16px; }
+
+.edit-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 10px 14px; border-radius: 10px; font-size: 14px;
+  background: rgba(37, 99, 235, 0.08); border: 1px solid rgba(37, 99, 235, 0.3);
+}
+.edit-banner.hidden { display: none; }
 
 /* Couleur du devis */
 .color-picker { position: relative; display: inline-block; margin-top: 10px; }

@@ -188,7 +188,7 @@ async function getState(db, user) {
 async function listQuotes(db) {
   const { results } = await db
     .prepare(
-      `SELECT q.seq, q.number, q.issue_date, q.valid_until, q.subject, q.issuer_name, q.client_name,
+      `SELECT q.seq, q.number, q.version, q.issue_date, q.valid_until, q.subject, q.issuer_name, q.client_name,
               q.currency, q.subtotal, q.tva_total, q.total, q.created_at, q.created_by,
               COUNT(i.seq) AS invoice_count,
               COALESCE(SUM(i.subtotal - COALESCE((
@@ -215,6 +215,14 @@ async function getQuote(db, seq) {
     )
     .bind(seq)
     .all();
+  const versions = await db
+    .prepare(
+      `SELECT version, issue_date, currency, total, created_at, created_by
+       FROM quote_versions WHERE quote_seq = ? ORDER BY version DESC`
+    )
+    .bind(seq)
+    .all();
+  row.versions = versions.results;
   row.invoices = results.map((i) => Object.assign(i, { snapshot: JSON.parse(i.snapshot) }));
   return row;
 }
@@ -254,7 +262,78 @@ async function createQuote(db, body, user) {
     db.prepare("UPDATE quote_counter SET next_seq = next_seq + 1 WHERE id = 1"),
   ]);
   const row = inserted.results[0];
-  return { seq: row.seq, number: row.number, createdAt: row.created_at, nextSeq: row.seq + 1, snapshot };
+  return { seq: row.seq, number: row.number, version: 1, createdAt: row.created_at, nextSeq: row.seq + 1, snapshot };
+}
+
+// Numéro affiché : la version n'apparaît qu'à partir de la deuxième.
+function quoteNumber(q) {
+  return q.number + (q.version > 1 ? " · v" + q.version : "");
+}
+
+// Remplace le contenu d'un devis. Le numéro ne change pas ; la version
+// précédente est archivée dans la même transaction. Refusé si une facture est
+// reliée, ou si quelqu'un d'autre a modifié le devis entre-temps.
+async function updateQuote(db, seq, body, user) {
+  const { snapshot, subtotal, tvaTotal, total } = cleanSnapshot(body && body.snapshot, "quote");
+  const snapJson = JSON.stringify(snapshot);
+  if (snapJson.length > MAX_SNAPSHOT_CHARS) throw new HttpError(413, "Devis trop volumineux");
+  const base = parseInt(body.version, 10) || 0;
+  const editable = "seq = ? AND version = ? AND NOT EXISTS (SELECT 1 FROM invoices WHERE quote_seq = quotes.seq)";
+  const [, updated] = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO quote_versions (quote_seq, version, issue_date, currency, total, snapshot, created_at, created_by)
+         SELECT seq, version, issue_date, currency, total, snapshot, created_at, created_by
+         FROM quotes WHERE ${editable}`
+      )
+      .bind(seq, base),
+    db
+      .prepare(
+        `UPDATE quotes SET version = version + 1, issue_date = ?, valid_until = ?, subject = ?, issuer_name = ?,
+           client_name = ?, currency = ?, subtotal = ?, tva_total = ?, total = ?, snapshot = ?, created_by = ?,
+           created_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+         WHERE ${editable} RETURNING seq, number, version`
+      )
+      .bind(
+        snapshot.issueDate,
+        snapshot.dueDate,
+        snapshot.subject || null,
+        snapshot.issuer.raisonSociale || null,
+        snapshot.client.raisonSociale || snapshot.client.nomPrenom || null,
+        snapshot.currency,
+        subtotal,
+        tvaTotal,
+        total,
+        snapJson,
+        user,
+        seq,
+        base
+      ),
+  ]);
+  const row = updated.results[0];
+  if (!row) {
+    const quote = await getQuote(db, seq);
+    throw new HttpError(
+      409,
+      quote.invoices.length
+        ? "Une facture est reliée au devis " + quote.number + " : il ne peut plus être modifié."
+        : "Le devis " + quote.number + " a été modifié entre-temps. Rouvrez-le depuis l'historique."
+    );
+  }
+  return { ...row, snapshot };
+}
+
+async function getQuoteVersion(db, seq, version) {
+  const row = await db
+    .prepare(
+      `SELECT q.number, v.version, v.snapshot FROM quote_versions v JOIN quotes q ON q.seq = v.quote_seq
+       WHERE v.quote_seq = ? AND v.version = ?`
+    )
+    .bind(seq, version)
+    .first();
+  if (!row) throw new HttpError(404, "Version introuvable");
+  row.snapshot = JSON.parse(row.snapshot);
+  return row;
 }
 
 // Vérifie qu'une facture peut être reliée à ce devis (et à cette échéance).
@@ -302,13 +381,16 @@ async function createInvoice(db, body, user) {
   let milestoneId = null;
   if (body.quoteSeq) {
     const { quote, milestone } = await checkLink(db, body.quoteSeq, body.milestoneId, snapshot);
+    if (body.quoteVersion && body.quoteVersion !== quote.version) {
+      throw new HttpError(409, "Le devis " + quote.number + " a été modifié entre-temps. Pré-remplissez à nouveau la facture.");
+    }
     const already = quote.invoices.reduce((s, i) => s + i.subtotal - optionsSubtotal(i.snapshot.lines), 0);
     const added = subtotal - optionsSubtotal(snapshot.lines);
     if (!body.force && added > 0 && already + added > quote.subtotal + 0.05) {
       throw new HttpError(409, "Avec cette facture, le total facturé dépasse le montant du devis " + quote.number + ".", "over");
     }
     quoteSeq = quote.seq;
-    snapshot.quote = { number: quote.number, issueDate: quote.issue_date };
+    snapshot.quote = { number: quoteNumber(quote), issueDate: quote.issue_date };
     if (milestone) {
       milestoneId = milestone.id;
       snapshot.milestoneType = milestone.type;
@@ -451,7 +533,13 @@ async function route(request, env, user, segs) {
   }
 
   if (a === "quotes" && !b && m === "POST") return json(await createQuote(db, await readJson(request), user), 201);
-  if (a === "quotes" && b && m === "GET") return json(await getQuote(db, parseInt(b, 10)));
+  if (a === "quotes" && b && !c && m === "PUT") {
+    return json(await updateQuote(db, parseInt(b, 10), await readJson(request), user));
+  }
+  if (a === "quotes" && b && c === "versions" && m === "GET") {
+    return json(await getQuoteVersion(db, parseInt(b, 10), parseInt(segs[3], 10)));
+  }
+  if (a === "quotes" && b && !c && m === "GET") return json(await getQuote(db, parseInt(b, 10)));
 
   if (a === "import" && m === "POST") return json(await importLocal(db, await readJson(request), user));
 
