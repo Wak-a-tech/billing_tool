@@ -1,12 +1,12 @@
-# Générateur de factures
+# Générateur de devis et factures
 
-Outil web de génération de factures PDF, partagé entre associés.
+Outil web de génération de devis et factures PDF, partagé entre associés.
 En ligne sur **https://wak-factures.pages.dev**, protégé par Cloudflare Access
 (connexion par code reçu par email, réservée aux adresses autorisées).
 
 Les PDF sont produits dans le navigateur. Le serveur conserve uniquement les
-données partagées : compteur de factures, entreprises enregistrées, logo,
-préfixe et historique des factures.
+données partagées : compteurs, entreprises enregistrées, logo,
+préfixe et historique des devis et factures.
 
 > 📄 Déploiement, administration et développement local :
 > **[INSTALLATION.md](INSTALLATION.md)**.
@@ -15,33 +15,49 @@ préfixe et historique des factures.
 
 ## Fonctionnalités
 
-- Numéro de facture automatique : `Facture n°<PRÉFIXE>-AAAA-xxxx`
-  (préfixe et compteur partagés, réglables dans **Paramètres**).
+- Choix **Devis / Facture** en haut de page.
+- Numéros automatiques : `Facture n°<PRÉFIXE>-AAAA-xxxx` et
+  `Devis n°<PRÉFIXE>-D-AAAA-xxxx` (préfixe et compteurs partagés, réglables dans **Paramètres**).
 - Logo de l'entreprise (PNG, JPG, WEBP, GIF, SVG — converti automatiquement).
 - Dates d'émission (aujourd'hui par défaut) et d'échéance (+1 mois par défaut).
 - Coordonnées de l'entreprise émettrice et de l'entreprise facturée,
   **enregistrables** pour être resélectionnées ensuite.
+- IBAN et BIC de l'émetteur, affichés sur les factures payables par virement.
 - Case « TVA non applicable » (mention *art. 293 B du CGI* sur le PDF).
 - Devise (Euro par défaut, + USD / GBP / CHF).
-- Lignes de facturation : description, quantité, prix unitaire, taux de TVA
+- Lignes de facturation : description, quantité, unité, prix unitaire, remise, taux de TVA
   (20 / 10 / 5,5 / 2,1 %), avec calcul en direct des totaux HT / TVA / TTC.
+- **Échéancier** (devis) : un acompte, autant de facturations intermédiaires que
+  voulu et un solde, chacun avec sa date et sa part en % ou en € HT. Le solde
+  peut aussi prendre « le reste ». L'échéancier doit couvrir 100 % du devis.
+- **Options et variables** (devis) : une ligne cochée « Option » n'a qu'un prix à
+  l'unité. Elle figure dans un tableau séparé, hors total. L'étape « Options »
+  de l'échéancier prévoit sa date de facturation ; les quantités réelles se
+  saisissent sur la facture, sans compter dans le montant du devis.
+- Pagination « numéro · Page 1/2 » en bas de chaque page.
+- **Lien devis ↔ factures** : *Historique → Factures* sur un devis permet de
+  facturer chaque étape (facture pré‑remplie) ou de relier une facture existante ;
+  l'historique des factures permet de relier, déplacer ou détacher une facture.
+  La facture de solde reprend le devis et déduit les factures déjà reliées.
+- Conditions de paiement, pénalités de retard, indemnité de 40 € et escompte,
+  modifiables et repris d'un document à l'autre.
 - **Prévisualiser** (PDF à l'écran) et **Générer** (téléchargement du PDF).
 - **Numérotation partagée** : le numéro est attribué par le serveur au clic sur
   *Générer*. Deux personnes ne peuvent jamais obtenir le même numéro, et il n'y
   a pas de trou dans la séquence.
-- **Historique** des factures émises (numéro, date, client, montant, auteur),
+- **Historique** des devis et des factures émis (numéro, date, client, montant, auteur),
   avec re‑téléchargement du PDF à l'identique.
 
 ## Où sont stockées les données ?
 
 | Donnée | Emplacement |
 |---|---|
-| Compteur, préfixe, logo, entreprises enregistrées, historique | Base Cloudflare D1 `wak-factures`, partagée |
-| Devise, case TVA, dernières entreprises sélectionnées | `localStorage` de chaque navigateur |
+| Compteurs, préfixe, logo, entreprises enregistrées, historique | Base Cloudflare D1 `wak-factures`, partagée |
+| Mode, devise, case TVA, conditions, dernières entreprises sélectionnées | `localStorage` de chaque navigateur |
 | PDF générés | Dossier *Téléchargements* (re‑générables depuis l'historique) |
 
 Les factures émises ne sont jamais supprimées. Pour annuler une facture, émettez
-un avoir.
+un avoir, et détachez-la de son devis si l'étape doit être refacturée.
 
 ## Téléchargements multiples (Chrome / Edge)
 
@@ -62,7 +78,7 @@ billing_tool/
 │   └── vendor/              pdfmake + polices
 ├── functions/api/
 │   ├── _middleware.js       vérification Cloudflare Access + liste d'emails
-│   └── [[path]].js          API : état, entreprises, compteur, factures
+│   └── [[path]].js          API : état, entreprises, compteurs, devis, factures
 ├── migrations/              schéma de la base D1
 ├── wrangler.toml            configuration Cloudflare
 └── INSTALLATION.md          déploiement et administration
@@ -84,6 +100,6 @@ billing_tool/
 MIT — voir [LICENSE](LICENSE). Inclut pdfmake (MIT) et la police Roboto
 (Apache‑2.0).
 
-Cet outil aide à produire des factures mais ne constitue pas un conseil
+Cet outil aide à produire des devis et factures mais ne constitue pas un conseil
 juridique ou comptable : il vous appartient de vérifier la conformité des
 mentions obligatoires avec votre situation.

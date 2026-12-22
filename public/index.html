@@ -3,13 +3,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Générateur de factures — WAK</title>
+  <title>Devis et factures — WAK</title>
   <link rel="stylesheet" href="css/style.css" />
 </head>
-<body class="loading">
+<body class="loading" data-mode="invoice">
   <div class="sheet">
     <header class="page-head">
-      <h1>Générateur de factures</h1>
+      <div class="mode-switch" role="group" aria-label="Type de document">
+        <button type="button" id="modeQuote" aria-pressed="false">Devis</button>
+        <button type="button" id="modeInvoice" aria-pressed="true">Facture</button>
+      </div>
       <div class="head-actions">
         <span class="current-user" id="currentUser"></span>
         <button type="button" class="btn btn-ghost btn-sm" id="toggleHistory">Historique</button>
@@ -20,11 +23,11 @@
     <p class="boot-error hidden" id="bootError"></p>
 
     <section class="card history-card hidden" id="historyPanel">
-      <h2>Factures émises</h2>
+      <h2 id="historyTitle">Factures émises</h2>
       <div class="history-scroll">
         <table class="history">
           <thead>
-            <tr><th>Numéro</th><th>Émise le</th><th>Client</th><th class="num">Total</th><th>Par</th><th></th></tr>
+            <tr id="historyHead"></tr>
           </thead>
           <tbody id="historyBody"></tbody>
         </table>
@@ -39,11 +42,15 @@
           <input type="text" id="numPrefix" maxlength="12" placeholder="WAK" />
         </div>
         <div class="field grow">
-          <label for="nextSeq">Prochain numéro de séquence (xxxx)</label>
+          <label for="nextSeq">Prochain numéro de facture (xxxx)</label>
           <input type="number" id="nextSeq" min="1" step="1" />
         </div>
+        <div class="field grow">
+          <label for="nextQuoteSeq">Prochain numéro de devis (xxxx)</label>
+          <input type="number" id="nextQuoteSeq" min="1" step="1" />
+        </div>
       </div>
-      <p class="hint">Le numéro complet s'affiche sous la forme <code>Facture n°<span id="prefixHint">WAK</span>-AAAA-xxxx</code> et s'incrémente à chaque génération. Ces réglages sont partagés : ils s'appliquent à tout le monde.</p>
+      <p class="hint">Le numéro s'affiche sous la forme <code>Facture n°<span class="prefix-hint">WAK</span>-AAAA-xxxx</code> ou <code>Devis n°<span class="prefix-hint">WAK</span>-D-AAAA-xxxx</code> et s'incrémente à chaque génération. Ces réglages sont partagés : ils s'appliquent à tout le monde.</p>
       <div class="settings-actions">
         <button type="button" class="btn btn-sm" id="saveSettings">Enregistrer</button>
         <button type="button" class="btn btn-sm btn-ghost" id="importBtn">Importer des données locales (.json)…</button>
@@ -77,8 +84,43 @@
         </div>
         <div class="col">
           <div class="field">
-            <label for="dateEcheance">Date d'échéance</label>
+            <label for="dateEcheance" id="dateEcheanceLabel">Date d'échéance</label>
             <input type="text" id="dateEcheance" inputmode="numeric" placeholder="jj/mm/aaaa" maxlength="10" />
+          </div>
+        </div>
+      </div>
+
+      <!-- devis relié (factures uniquement) -->
+      <div class="row only-invoice">
+        <div class="col">
+          <div class="field">
+            <label for="linkQuote">Devis relié (facultatif)</label>
+            <select id="linkQuote"></select>
+          </div>
+        </div>
+        <div class="col">
+          <div class="field">
+            <label for="linkMilestone">Échéance du devis</label>
+            <div class="with-button">
+              <select id="linkMilestone" disabled></select>
+              <button type="button" class="btn btn-sm" id="linkFill" disabled>Pré-remplir</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- objet, dates de prestation -->
+      <div class="row">
+        <div class="col">
+          <div class="field">
+            <label for="subject">Objet</label>
+            <input type="text" id="subject" placeholder="Nom du projet ou de la mission" />
+          </div>
+        </div>
+        <div class="col">
+          <div class="field">
+            <label for="servicePeriod">Dates de la prestation</label>
+            <input type="text" id="servicePeriod" placeholder="Du 4 janvier au 12 mars 2027" />
           </div>
         </div>
       </div>
@@ -88,7 +130,7 @@
         <!-- 4 : émetteur -->
         <div class="col">
           <fieldset class="party">
-            <legend>Entreprise qui facture</legend>
+            <legend>Votre entreprise</legend>
             <div class="party-select">
               <select id="issuerSelect"><option value="">— Nouvelle entreprise —</option></select>
               <button type="button" class="btn btn-sm" id="issuerSave">Enregistrer</button>
@@ -120,13 +162,28 @@
             </div>
             <div class="field"><label for="i_rcs">RCS</label>
               <input type="text" id="i_rcs" placeholder="Ville 000 000 000" /></div>
+            <div class="field"><label for="i_tvaIntra">N° de TVA intracommunautaire</label>
+              <input type="text" id="i_tvaIntra" placeholder="FR00 000000000" /></div>
+            <div class="row-inline">
+              <div class="field grow"><label for="i_email">Adresse mail</label>
+                <input type="email" id="i_email" /></div>
+              <div class="field grow"><label for="i_telephone">Téléphone</label>
+                <input type="text" id="i_telephone" inputmode="tel" /></div>
+            </div>
+            <div class="row-inline">
+              <div class="field grow"><label for="i_iban">IBAN</label>
+                <input type="text" id="i_iban" autocomplete="off" spellcheck="false" placeholder="FR76 …" /></div>
+              <div class="field"><label for="i_bic">BIC</label>
+                <input type="text" id="i_bic" autocomplete="off" spellcheck="false" maxlength="11" /></div>
+            </div>
+            <p class="hint">Affichés sur les factures payables par virement.</p>
           </fieldset>
         </div>
 
         <!-- 5 : client -->
         <div class="col">
           <fieldset class="party">
-            <legend>Entreprise à facturer</legend>
+            <legend>Client</legend>
             <div class="party-select">
               <select id="clientSelect"><option value="">— Nouvelle entreprise —</option></select>
               <button type="button" class="btn btn-sm" id="clientSave">Enregistrer</button>
@@ -142,6 +199,8 @@
               <input type="text" id="c_telephone" inputmode="tel" /></div>
             <div class="field"><label for="c_email">Adresse mail</label>
               <input type="email" id="c_email" /></div>
+            <div class="field"><label for="c_siren">SIREN</label>
+              <input type="text" id="c_siren" /></div>
           </fieldset>
         </div>
       </div>
@@ -169,17 +228,58 @@
         <div class="lines-head" id="linesHead">
           <span>Description</span>
           <span>Quantité</span>
-          <span>Prix unitaire</span>
+          <span>Unité</span>
+          <span>Prix unitaire HT</span>
+          <span>Remise %</span>
           <span class="tva-col">Taux TVA</span>
+          <span class="only-quote">Option</span>
           <span>Montant</span>
           <span></span>
         </div>
         <div id="linesBody"></div>
         <button type="button" class="btn btn-add" id="addLine" aria-label="Ajouter une ligne">＋ Ajouter une ligne</button>
+        <datalist id="unitList">
+          <option value="jour(s)"></option><option value="heure(s)"></option><option value="forfait"></option>
+          <option value="mois"></option><option value="unité(s)"></option>
+          <option value="RDV"></option><option value="participant(s)"></option>
+        </datalist>
       </div>
 
       <!-- totaux (aperçu live) -->
       <div class="totals" id="totalsPreview"></div>
+
+      <!-- échéancier (devis uniquement) -->
+      <fieldset class="party only-quote">
+        <legend>Échéancier de facturation</legend>
+        <div class="ms-head" id="msHead">
+          <span>Étape</span><span>Date de facturation</span><span>Part</span><span></span><span class="num">Montant HT</span><span class="num ms-ttc">Montant TTC</span><span></span>
+        </div>
+        <div id="msBody"></div>
+        <p class="ms-status" id="msStatus" role="status"></p>
+        <div class="settings-actions">
+          <button type="button" class="btn btn-sm" id="addAcompte">＋ Acompte</button>
+          <button type="button" class="btn btn-sm" id="addInter">＋ Facturation intermédiaire</button>
+          <button type="button" class="btn btn-sm" id="addSolde">＋ Solde</button>
+          <button type="button" class="btn btn-sm" id="addOptions">＋ Options</button>
+        </div>
+      </fieldset>
+
+      <!-- conditions -->
+      <fieldset class="party">
+        <legend>Conditions</legend>
+        <div class="row-inline">
+          <div class="field grow only-quote"><label for="paymentDelay">Délai de paiement</label>
+            <input type="text" id="paymentDelay" /></div>
+          <div class="field grow"><label for="paymentMethod">Mode de paiement</label>
+            <input type="text" id="paymentMethod" placeholder="Virement bancaire, carte, chèque…" /></div>
+        </div>
+        <div class="field only-quote"><label for="exclusions">Non inclus dans l'offre</label>
+          <textarea id="exclusions" rows="2" placeholder="Ex. : plus de deux allers-retours de corrections, licences, déplacements"></textarea></div>
+        <div class="field"><label for="legalTerms">Pénalités de retard, indemnité, escompte</label>
+          <textarea id="legalTerms" rows="3"></textarea></div>
+        <div class="field"><label for="mentions">Autres mentions (CGV, propriété intellectuelle…)</label>
+          <textarea id="mentions" rows="2"></textarea></div>
+      </fieldset>
 
       <!-- 9 : boutons -->
       <div class="actions">
@@ -195,7 +295,7 @@
         <span>Prévisualisation</span>
         <button type="button" class="btn btn-sm" id="previewClose">Fermer</button>
       </div>
-      <iframe id="previewFrame" title="Prévisualisation de la facture"></iframe>
+      <iframe id="previewFrame" title="Prévisualisation du document"></iframe>
     </div>
   </div>
 

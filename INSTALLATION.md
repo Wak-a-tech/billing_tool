@@ -13,11 +13,11 @@ l'accès est filtré par **Cloudflare Access**. Tout tient dans l'offre gratuite
 
 1. Ouvrir **https://wak-factures.pages.dev**.
 2. Saisir son email autorisé, puis le code reçu par email (Cloudflare Access).
-3. Remplir la facture, puis cliquer sur **Générer**. Le numéro définitif est
+3. Choisir **Devis** ou **Facture**, remplir le formulaire, puis cliquer sur **Générer**. Le numéro définitif est
    attribué à ce moment‑là. Si l'associé vient de générer une facture, on
    obtient automatiquement le numéro suivant.
-4. **Historique** liste toutes les factures émises. Le bouton **PDF** re‑télécharge
-   une facture à l'identique (avec le logo actuel).
+4. **Historique** liste les devis ou les factures émis, selon le mode choisi. Le bouton **PDF** re‑télécharge
+   un document à l'identique (avec le logo actuel).
 
 Le numéro affiché en haut du formulaire est le prochain numéro libre. Il se met
 à jour quand on revient sur l'onglet.

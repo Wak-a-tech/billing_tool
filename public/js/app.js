@@ -1,4 +1,4 @@
-/* Générateur de factures WAK — 100 % navigateur, aucune dépendance réseau. */
+/* Générateur de devis et factures WAK — 100 % navigateur, aucune dépendance réseau. */
 (function () {
   "use strict";
 
@@ -27,7 +27,7 @@
   }
 
   // État partagé, chargé depuis /api/state.
-  var S = { user: "", nextSeq: 1, prefix: "WAK", logo: null, issuers: [], clients: [] };
+  var S = { user: "", nextSeq: 1, nextQuoteSeq: 1, quotes: [], prefix: "WAK", logo: null, issuers: [], clients: [] };
 
   function api(method, path, body) {
     return fetch("/api/" + path, {
@@ -47,7 +47,11 @@
             return {};
           })
           .then(function (data) {
-            if (!res.ok) throw new Error(data.error || "erreur serveur (" + res.status + ")");
+            if (!res.ok) {
+              var err = new Error(data.error || "erreur serveur (" + res.status + ")");
+              err.code = data.code;
+              throw err;
+            }
             return data;
           });
       });
@@ -169,6 +173,25 @@
     });
   }
 
+  function compactIban(s) {
+    return String(s || "").replace(/\s/g, "").toUpperCase();
+  }
+  // Clé de contrôle (modulo 97) : détecte les fautes de frappe.
+  function validIban(s) {
+    var v = compactIban(s);
+    if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(v) || (v.slice(0, 2) === "FR" && v.length !== 27)) return false;
+    var rest = 0;
+    (v.slice(4) + v.slice(0, 4)).split("").forEach(function (c) {
+      parseInt(c, 36).toString().split("").forEach(function (d) {
+        rest = (rest * 10 + Number(d)) % 97;
+      });
+    });
+    return rest === 1;
+  }
+  function isTransfer(method) {
+    return /virement/i.test(method || "");
+  }
+
   function uid() {
     return "e" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   }
@@ -278,8 +301,13 @@
     "siren",
     "siret",
     "rcs",
+    "tvaIntra",
+    "email",
+    "telephone",
+    "iban",
+    "bic",
   ];
-  var CLIENT_FIELDS = ["raisonSociale", "nomPrenom", "adresse", "telephone", "email"];
+  var CLIENT_FIELDS = ["raisonSociale", "nomPrenom", "adresse", "telephone", "email", "siren"];
 
   function makeParty(cfg) {
     var list = [];
@@ -324,6 +352,10 @@
         toast("Renseignez au moins la raison sociale avant d'enregistrer.", "error");
         return;
       }
+      if (data.iban && !validIban(data.iban)) {
+        toast("IBAN invalide : vérifiez la saisie.", "error");
+        return;
+      }
       var id = selectEl.value || uid();
       api("PUT", "parties/" + encodeURIComponent(id), { kind: cfg.kind, data: data })
         .then(function () {
@@ -365,6 +397,21 @@
       writeForm: writeForm,
       readForm: readForm,
       selectEl: selectEl,
+      // Remplit le formulaire depuis un document archivé, en resélectionnant
+      // l'entreprise enregistrée du même nom si elle existe.
+      load: function (obj) {
+        writeForm(obj);
+        var match = list.filter(function (x) {
+          return x.raisonSociale && x.raisonSociale === obj.raisonSociale;
+        })[0];
+        selectEl.value = match ? match.id : "";
+        // Les coordonnées bancaires à jour priment sur celles du document archivé.
+        if (match && match.iban) {
+          ["iban", "bic"].forEach(function (f) {
+            $(cfg.prefix + f).value = match[f] || "";
+          });
+        }
+      },
       // Remplace la liste par la version serveur en gardant la sélection si
       // l'entreprise existe toujours (sans toucher au formulaire en cours).
       setList: function (newList) {
@@ -397,8 +444,25 @@
   // ---------------------------------------------------------------------------
   // Préférences locales (devise, TVA, dernières entreprises sélectionnées)
   // ---------------------------------------------------------------------------
+  // Conditions reprises d'un document à l'autre (modifiables à chaque fois).
+  var DEFAULT_TERMS = {
+    paymentDelay: "30 jours à compter de la date de facture",
+    paymentMethod: "Virement bancaire",
+    legalTerms:
+      "Pénalités de retard : taux de refinancement de la BCE majoré de 10 points, exigibles sans rappel.\n" +
+      "Indemnité forfaitaire pour frais de recouvrement en cas de retard : 40 €.\n" +
+      "Pas d'escompte pour paiement anticipé.",
+    mentions: "",
+  };
+
   function persistSettings() {
+    var terms = {};
+    Object.keys(DEFAULT_TERMS).forEach(function (f) {
+      terms[f] = $(f).value;
+    });
     savePrefs({
+      mode: mode,
+      terms: terms,
       devise: $("devise").value,
       tvaNonApplicable: $("tvaNonApplicable").checked,
       issuerId: issuer.selectEl.value,
@@ -416,6 +480,17 @@
     { v: "2.1", label: "2,1 %" },
   ];
 
+  function numberInput(cls, placeholder, value) {
+    var el = document.createElement("input");
+    el.type = "number";
+    el.min = "0";
+    el.step = "any";
+    el.placeholder = placeholder;
+    el.value = value != null ? value : "";
+    el.className = cls;
+    return el;
+  }
+
   function addLine(data) {
     data = data || {};
     var row = document.createElement("div");
@@ -427,21 +502,24 @@
     desc.value = data.description || "";
     desc.className = "desc-cell";
 
-    var qty = document.createElement("input");
-    qty.type = "number";
-    qty.min = "0";
-    qty.step = "any";
-    qty.placeholder = "0";
-    qty.value = data.qty != null ? data.qty : "";
-    qty.className = "qty-cell";
+    var qty = numberInput("qty-cell", "0", data.qty);
+    qty.setAttribute("aria-label", "Quantité");
 
-    var pu = document.createElement("input");
-    pu.type = "number";
-    pu.min = "0";
-    pu.step = "any";
-    pu.placeholder = "0.00";
-    pu.value = data.pu != null ? data.pu : "";
-    pu.className = "pu-cell";
+    var unit = document.createElement("input");
+    unit.type = "text";
+    unit.setAttribute("list", "unitList");
+    unit.setAttribute("aria-label", "Unité");
+    unit.placeholder = "unité";
+    unit.maxLength = 30;
+    unit.value = data.unit || "";
+    unit.className = "unit-cell";
+
+    var pu = numberInput("pu-cell", "0.00", data.pu);
+    pu.setAttribute("aria-label", "Prix unitaire HT");
+
+    var discount = numberInput("discount-cell", "0", data.discount || null);
+    discount.max = "100";
+    discount.setAttribute("aria-label", "Remise en pourcentage");
 
     var tvaWrap = document.createElement("div");
     tvaWrap.className = "tva-cell";
@@ -454,6 +532,18 @@
     });
     tva.value = data.tva || "20";
     tvaWrap.appendChild(tva);
+
+    var optWrap = document.createElement("label");
+    optWrap.className = "opt-cell only-quote";
+    optWrap.title = "Prix à l'unité, facturé selon les quantités réelles et hors total du devis";
+    var opt = document.createElement("input");
+    opt.type = "checkbox";
+    opt.checked = !!data.option;
+    opt.setAttribute("aria-label", "En option");
+    var optText = document.createElement("span");
+    optText.textContent = "En option";
+    optWrap.append(opt, optText);
+    opt.addEventListener("change", recompute);
 
     var amount = document.createElement("div");
     amount.className = "amount";
@@ -469,17 +559,27 @@
       recompute();
     });
 
-    [desc, qty, pu].forEach(function (el) {
+    [desc, qty, pu, discount].forEach(function (el) {
       el.addEventListener("input", recompute);
     });
     tva.addEventListener("change", recompute);
 
-    row.append(desc, qty, pu, tvaWrap, amount, del);
+    row.append(desc, qty, unit, pu, discount, tvaWrap, optWrap, amount, del);
+    row._sync = function () {
+      var quoted = opt.checked && mode === "quote";
+      row.classList.toggle("is-option", opt.checked);
+      desc.title = opt.checked ? "Option du devis" : "";
+      qty.disabled = quoted;
+    };
     row._get = function () {
       return {
         description: desc.value.trim(),
-        qty: parseFloat(qty.value) || 0,
+        // Une option n'a pas de quantité au devis : seulement à la facturation.
+        qty: opt.checked && mode === "quote" ? 0 : parseFloat(qty.value) || 0,
+        option: opt.checked,
+        unit: unit.value.trim(),
         pu: parseFloat(pu.value) || 0,
+        discount: Math.min(100, Math.max(0, parseFloat(discount.value) || 0)),
         tva: parseFloat(tva.value) || 0,
         _amountEl: amount,
       };
@@ -506,10 +606,10 @@
     var tvaByRate = {};
 
     lines.forEach(function (l) {
-      var amt = l.qty * l.pu;
+      var amt = l.qty * l.pu * (1 - (l.discount || 0) / 100);
       l._amount = amt;
       subtotal += amt;
-      if (!noTva && l.tva > 0) {
+      if (!noTva && l.tva > 0 && !(l.option && !l.qty)) {
         tvaByRate[l.tva] = (tvaByRate[l.tva] || 0) + amt * (l.tva / 100);
       }
     });
@@ -530,9 +630,12 @@
   }
 
   function recompute() {
+    Array.prototype.forEach.call($("linesBody").children, function (row) {
+      row._sync();
+    });
     var t = computeTotals();
     t.lines.forEach(function (l) {
-      if (l._amountEl) l._amountEl.textContent = fmtMoney(l._amount);
+      if (l._amountEl) l._amountEl.textContent = l.option && mode === "quote" ? "Hors total" : fmtMoney(l._amount);
     });
 
     // aperçu totaux
@@ -562,14 +665,284 @@
         });
       trow("Total TTC", fmtMoney(t.total));
     }
-    trow("Montant dû", fmtMoney(t.total), "grand");
+    if (mode === "invoice") trow("Montant dû", fmtMoney(t.total), "grand");
     if (t.noTva) {
       var m = document.createElement("div");
       m.className = "t-mention";
       m.textContent = "TVA non applicable, art. 293 B du CGI";
       box.appendChild(m);
     }
+    renderMilestones();
   }
+
+  // ---------------------------------------------------------------------------
+  // Échéancier de facturation (devis)
+  // ---------------------------------------------------------------------------
+  var MS_LABELS = { acompte: "Acompte", intermediaire: "Facturation intermédiaire", solde: "Solde", options: "Options et variables" };
+  var MS_ORDER = { acompte: 0, intermediaire: 1, solde: 2, options: 3 };
+
+  function round2(n) {
+    return Math.round((n + Number.EPSILON) * 100) / 100;
+  }
+
+  // Libellés des étapes, numérotées s'il y en a plusieurs du même type.
+  function milestoneLabels(milestones) {
+    return milestones.map(function (m) {
+      var same = milestones.filter(function (x) {
+        return x.type === m.type;
+      });
+      return MS_LABELS[m.type] + (same.length > 1 ? " " + (same.indexOf(m) + 1) : "");
+    });
+  }
+
+  // Montant HT par taux de TVA (clé "0" quand la TVA n'est pas applicable),
+  // sans les options : elles s'ajoutent au devis, sans en faire partie.
+  function htByRate(lines, noTva) {
+    var out = {};
+    lines.forEach(function (l) {
+      if (l.option) return;
+      var k = noTva ? "0" : String(l.tva);
+      out[k] = (out[k] || 0) + l.qty * l.pu * (1 - (l.discount || 0) / 100);
+    });
+    Object.keys(out).forEach(function (k) {
+      out[k] = round2(out[k]);
+    });
+    return out;
+  }
+
+  // Calcule chaque échéance (HT, TTC, répartition par taux de TVA) au prorata
+  // du devis. `gap` : part du total HT que l'échéancier ne couvre pas.
+  function computeSchedule(milestones, lines, noTva) {
+    var base = htByRate(lines, noTva);
+    var rates = Object.keys(base);
+    var total = round2(
+      rates.reduce(function (s, k) {
+        return s + base[k];
+      }, 0)
+    );
+    var hts = milestones.map(function (m) {
+      if (m.mode === "rest" || m.type === "options") return 0;
+      return round2(m.mode === "percent" ? (total * m.value) / 100 : m.value);
+    });
+    var gap = round2(
+      total -
+        hts.reduce(function (s, h) {
+          return s + h;
+        }, 0)
+    );
+    var restIdx = milestones.findIndex(function (m) {
+      return m.mode === "rest";
+    });
+    // Dernière étape chiffrée (les options n'ont pas de montant prévu).
+    var last = milestones.reduce(function (r, m, i) {
+      return m.type === "options" ? r : i;
+    }, -1);
+    if (restIdx >= 0 && gap > 0) {
+      hts[restIdx] = gap;
+      gap = 0;
+    } else if (restIdx < 0 && last >= 0 && Math.abs(gap) <= 0.01 * milestones.length + 0.001) {
+      hts[last] = round2(hts[last] + gap); // centimes d'arrondi des pourcentages
+      gap = 0;
+    }
+    var items = milestones.map(function (m, i) {
+      var shares = {};
+      var left = hts[i];
+      rates.forEach(function (k, j) {
+        var part = j === rates.length - 1 ? round2(left) : total ? round2((hts[i] * base[k]) / total) : 0;
+        shares[k] = part;
+        left -= part;
+      });
+      var ttc = rates.reduce(function (s, k) {
+        return s + shares[k] * (1 + Number(k) / 100);
+      }, 0);
+      return { m: m, ht: hts[i], ttc: ttc, shares: shares, percent: total ? (hts[i] / total) * 100 : 0 };
+    });
+    return { items: items, total: total, gap: gap, restEmpty: restIdx >= 0 && hts[restIdx] <= 0 };
+  }
+
+  function fmtPercent(n) {
+    return normSpace(new Intl.NumberFormat("fr-FR", { maximumFractionDigits: 2 }).format(n)) + " %";
+  }
+
+  function msRows() {
+    return Array.prototype.slice.call($("msBody").children);
+  }
+  // Lignes d'échéancier telles que saisies (date null si invalide).
+  function getMilestones() {
+    return msRows().map(function (row) {
+      return row._get();
+    });
+  }
+
+  function addMilestone(type) {
+    var rows = msRows();
+    var emission = parseDate($("dateEmission").value) || new Date();
+    var data = {
+      id: uid(),
+      type: type,
+      date: fmtDateInput(type === "acompte" ? emission : addMonths(emission, rows.length || 1)),
+      mode: { solde: "rest", options: "usage" }[type] || "percent",
+      value: type === "solde" || type === "options" ? "" : 30,
+    };
+
+    var row = document.createElement("div");
+    row.className = "ms-row";
+    var label = document.createElement("strong");
+
+    var date = document.createElement("input");
+    date.type = "text";
+    date.inputMode = "numeric";
+    date.maxLength = 10;
+    date.placeholder = "jj/mm/aaaa";
+    date.value = data.date;
+    date.setAttribute("aria-label", "Date de facturation");
+    attachDateMask(date);
+
+    var value = numberInput("", "0", data.value);
+    value.setAttribute("aria-label", "Part à facturer");
+
+    var modeSel = document.createElement("select");
+    modeSel.setAttribute("aria-label", "Unité de la part");
+    [["percent", "%"], ["amount", "€ HT"]]
+      .concat(type === "solde" ? [["rest", "Le reste"]] : type === "options" ? [["usage", "Au réel"]] : [])
+      .forEach(function (o) {
+        var opt = document.createElement("option");
+        opt.value = o[0];
+        opt.textContent = o[1];
+        modeSel.appendChild(opt);
+      });
+    modeSel.value = data.mode;
+    modeSel.disabled = type === "options";
+
+    var ht = document.createElement("span");
+    ht.className = "num";
+    var ttc = document.createElement("span");
+    ttc.className = "num ms-ttc";
+
+    var del = document.createElement("button");
+    del.type = "button";
+    del.className = "line-del";
+    del.setAttribute("aria-label", "Supprimer l'étape");
+    del.textContent = "✕";
+    del.addEventListener("click", function () {
+      row.remove();
+      renderMilestones();
+    });
+
+    date.addEventListener("input", renderMilestones);
+    value.addEventListener("input", renderMilestones);
+    modeSel.addEventListener("change", function () {
+      if (modeSel.value === "rest") value.value = "";
+      renderMilestones();
+    });
+
+    row.append(label, date, value, modeSel, ht, ttc, del);
+    row._get = function () {
+      var d = parseDate(date.value);
+      return {
+        id: data.id,
+        type: type,
+        date: d ? toIsoDate(d) : null,
+        mode: modeSel.value,
+        value: modeSel.value === "rest" || type === "options" ? 0 : parseFloat(value.value) || 0,
+      };
+    };
+    row._show = function (name, item) {
+      label.textContent = name;
+      ht.textContent = type === "options" ? "Hors total" : fmtMoney(item.ht);
+      ttc.textContent = type === "options" ? "" : fmtMoney(item.ttc);
+      value.disabled = modeSel.value === "rest" || type === "options";
+      var amountOpt = modeSel.querySelector('option[value="amount"]');
+      amountOpt.textContent = deviseSymbol() + ($("tvaNonApplicable").checked ? "" : " HT");
+    };
+    row._type = type;
+
+    // Ordre : acompte, intermédiaires, solde, options.
+    var next = rows.filter(function (r) {
+      return MS_ORDER[r._type] > MS_ORDER[type];
+    })[0];
+    $("msBody").insertBefore(row, next || null);
+    renderMilestones();
+  }
+
+  // Erreur bloquante de l'échéancier, ou null s'il est vide ou cohérent.
+  function scheduleError(ms, sch, lines) {
+    if (!ms.length) return null;
+    if (ms.some(function (m) { return !m.date; })) return "date de facturation invalide (jj/mm/aaaa).";
+    if (ms.some(function (m) { return m.mode !== "rest" && m.type !== "options" && (m.value <= 0 || (m.mode === "percent" && m.value > 100)); }))
+      return "indiquez une part pour chaque étape.";
+    if (ms.some(function (m) { return m.type === "options"; }) && !lines.some(function (l) { return l.option; }))
+      return "cochez « Option » sur au moins une ligne, ou supprimez l'étape « Options et variables ».";
+    if (sch.gap < 0) return "les étapes dépassent le total du devis de " + fmtMoney(-sch.gap) + ".";
+    if (sch.gap > 0) return "il reste " + fmtMoney(sch.gap) + " à répartir.";
+    if (sch.restEmpty) return "il ne reste rien à facturer pour le solde. Pour facturer les options à une autre date, utilisez l'étape « Options ».";
+    return null;
+  }
+
+  function currentSchedule() {
+    var ms = getMilestones();
+    var lines = getLines();
+    var sch = computeSchedule(ms, lines, $("tvaNonApplicable").checked);
+    return { ms: ms, sch: sch, error: scheduleError(ms, sch, lines) };
+  }
+
+  function renderMilestones() {
+    var cur = currentSchedule();
+    var labels = milestoneLabels(cur.ms);
+    msRows().forEach(function (row, i) {
+      row._show(labels[i], cur.sch.items[i]);
+    });
+    $("msBody").parentElement.classList.toggle("no-tva-ms", $("tvaNonApplicable").checked);
+    $("msHead").classList.toggle("hidden", !cur.ms.length);
+    var has = function (type) {
+      return cur.ms.some(function (m) {
+        return m.type === type;
+      });
+    };
+    $("addAcompte").disabled = has("acompte");
+    $("addSolde").disabled = has("solde");
+    var st = $("msStatus");
+    var empty = !cur.ms.length;
+    var bad = !empty && cur.sch.total > 0 && cur.error;
+    st.classList.toggle("bad", !!bad);
+    st.textContent = empty
+      ? "Sans étape, le devis sera facturé en une seule fois."
+      : bad
+        ? "À corriger : " + cur.error
+        : cur.sch.total > 0
+          ? "L'échéancier couvre 100 % du devis" + (has("options") ? ", options en plus." : ".")
+          : "Les montants s'afficheront une fois les lignes chiffrées.";
+  }
+
+  ["Acompte", "Inter", "Solde", "Options"].forEach(function (n) {
+    $("add" + n).addEventListener("click", function () {
+      addMilestone({ Acompte: "acompte", Inter: "intermediaire", Solde: "solde", Options: "options" }[n]);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Mode devis / facture
+  // ---------------------------------------------------------------------------
+  var mode = "invoice";
+
+  function setMode(m) {
+    mode = m === "quote" ? "quote" : "invoice";
+    var q = mode === "quote";
+    document.body.dataset.mode = mode;
+    $("modeQuote").setAttribute("aria-pressed", String(q));
+    $("modeInvoice").setAttribute("aria-pressed", String(!q));
+    $("dateEcheanceLabel").textContent = q ? "Valable jusqu'au" : "Date d'échéance";
+    renderInvoiceNumber();
+    recompute();
+    if (!$("historyPanel").classList.contains("hidden")) loadHistory();
+  }
+  [["modeQuote", "quote"], ["modeInvoice", "invoice"]].forEach(function (x) {
+    $(x[0]).addEventListener("click", function () {
+      if (mode === x[1]) return;
+      setMode(x[1]);
+      persistSettings();
+    });
+  });
 
   // ---------------------------------------------------------------------------
   // Numéro de facture
@@ -582,10 +955,12 @@
   }
   function currentInvoiceNumber() {
     var d = parseDate($("dateEmission").value) || new Date();
-    return S.prefix + "-" + d.getFullYear() + "-" + pad4(S.nextSeq);
+    return mode === "quote"
+      ? S.prefix + "-D-" + d.getFullYear() + "-" + pad4(S.nextQuoteSeq)
+      : S.prefix + "-" + d.getFullYear() + "-" + pad4(S.nextSeq);
   }
   function renderInvoiceNumber() {
-    $("invoiceNumber").textContent = "Facture n°" + currentInvoiceNumber();
+    $("invoiceNumber").textContent = (mode === "quote" ? "Devis n°" : "Facture n°") + currentInvoiceNumber();
   }
 
   // ---------------------------------------------------------------------------
@@ -617,6 +992,9 @@
     if (g("siret")) siren.push("SIRET " + g("siret"));
     if (siren.length) legal.push(siren.join(" - "));
     if (g("rcs")) legal.push("RCS " + g("rcs"));
+    if (g("tvaIntra")) legal.push("TVA intracommunautaire " + g("tvaIntra"));
+    if (g("telephone")) lines.push(g("telephone"));
+    if (g("email")) lines.push(g("email"));
 
     var stack = lines.map(function (l) {
       return typeof l === "string" ? { text: l } : l;
@@ -630,11 +1008,11 @@
     return stack;
   }
 
-  function partyStackClient(p) {
+  function partyStackClient(p, title) {
     var g = function (f) {
       return String(p[f] || "").trim();
     };
-    var stack = [{ text: "Facturer à", bold: true, margin: [0, 0, 0, 2] }];
+    var stack = [{ text: title, bold: true, margin: [0, 0, 0, 2] }];
     if (g("raisonSociale")) stack.push({ text: g("raisonSociale") });
     if (g("nomPrenom")) stack.push({ text: g("nomPrenom") });
     if (g("adresse"))
@@ -645,6 +1023,7 @@
         });
     if (g("telephone")) stack.push({ text: g("telephone") });
     if (g("email")) stack.push({ text: g("email") });
+    if (g("siren")) stack.push({ text: "SIREN " + g("siren"), color: "#333" });
     return stack;
   }
 
@@ -653,12 +1032,12 @@
     return { image: logoData.dataUrl, fit: [170, 80], alignment: "right" };
   }
 
-  // Tout ce qui figure sur une facture. C'est aussi ce qui est archivé dans
+  // Tout ce qui figure sur le document. C'est aussi ce qui est archivé dans
   // l'historique pour pouvoir re-télécharger le PDF plus tard.
   function collectSnapshot() {
     var emission = parseDate($("dateEmission").value) || new Date();
     var echeance = parseDate($("dateEcheance").value) || addMonths(emission, 1);
-    return {
+    var snap = {
       issueDate: toIsoDate(emission),
       dueDate: toIsoDate(echeance),
       currency: $("devise").value,
@@ -666,12 +1045,250 @@
       issuer: issuer.readForm(),
       client: client.readForm(),
       lines: getLines().map(function (l) {
-        return { description: l.description, qty: l.qty, pu: l.pu, tva: l.tva };
+        return {
+          description: l.description,
+          qty: l.qty,
+          unit: l.unit,
+          pu: l.pu,
+          discount: l.discount,
+          tva: l.tva,
+          option: l.option,
+        };
       }),
+    };
+    ["subject", "servicePeriod", "paymentMethod", "legalTerms", "mentions"]
+      .concat(mode === "quote" ? ["exclusions", "paymentDelay"] : [])
+      .forEach(function (f) {
+        snap[f] = $(f).value.trim();
+      });
+    if (mode === "quote") {
+      snap.milestones = getMilestones();
+    } else if (linked) {
+      // Le serveur réécrit ces deux champs à partir du devis réel.
+      snap.quote = { number: linked.number, issueDate: linked.issue_date };
+      var m = linkedMilestone();
+      if (m) snap.milestoneType = m.type;
+    }
+    return snap;
+  }
+
+  var INVOICE_TITLES = {
+    acompte: "Facture d'acompte",
+    intermediaire: "Facture intermédiaire",
+    solde: "Facture de solde",
+  };
+
+  var GRID_LAYOUT = {
+    fillColor: function (rowIndex) {
+      return rowIndex === 0 ? "#efefef" : null;
+    },
+    hLineWidth: function () {
+      return 0.5;
+    },
+    vLineWidth: function () {
+      return 0.5;
+    },
+    hLineColor: function () {
+      return "#8a8a8a";
+    },
+    vLineColor: function () {
+      return "#8a8a8a";
+    },
+    paddingTop: function () {
+      return 5;
+    },
+    paddingBottom: function () {
+      return 5;
+    },
+  };
+
+  function scheduleNodes(snap, money) {
+    var ms = snap.milestones || [];
+    if (!ms.length) return [];
+    var labels = milestoneLabels(ms);
+    var sch = computeSchedule(ms, snap.lines, snap.noTva);
+    var right = function (t) {
+      return { text: t, alignment: "right" };
+    };
+    var th = function (t, a) {
+      return { text: t, style: "th", alignment: a || "left" };
+    };
+    var body = [
+      [th("Étape"), th("Date de facturation"), th("Part", "right")].concat(
+        snap.noTva ? [th("Montant", "right")] : [th("Montant HT", "right"), th("Montant TTC", "right")]
+      ),
+    ];
+    sch.items.forEach(function (it, i) {
+      var date = fromIsoDate(it.m.date);
+      if (it.m.type === "options") {
+        var usage = { text: "Selon quantités réelles", alignment: "right", colSpan: snap.noTva ? 2 : 3 };
+        body.push([labels[i], date ? fmtDateLong(date) : "—", usage, ""].concat(snap.noTva ? [] : [""]));
+        return;
+      }
+      body.push(
+        [labels[i], date ? fmtDateLong(date) : "—", right(fmtPercent(it.percent)), right(money(it.ht))].concat(
+          snap.noTva ? [] : [right(money(it.ttc))]
+        )
+      );
+    });
+    return [
+      {
+        unbreakable: true,
+        margin: [0, 22, 0, 0],
+        stack: [
+          { text: "Échéancier de facturation", style: "h2" },
+          {
+            table: {
+              headerRows: 1,
+              widths: snap.noTva ? ["*", "auto", 50, 90] : ["*", "auto", 50, 80, 80],
+              body: body,
+            },
+            layout: GRID_LAYOUT,
+          },
+        ],
+      },
+    ];
+  }
+
+  // Options du devis : un prix à l'unité, sans quantité ni montant.
+  function optionNodes(options, noTva, money) {
+    if (!options.length) return [];
+    var hasDiscount = options.some(function (l) {
+      return l.discount > 0;
+    });
+    var cell = function (t, style) {
+      return { text: t, alignment: "right", style: style };
+    };
+    var head = [{ text: "Description", style: "th" }, cell(noTva ? "Prix unitaire" : "Prix unitaire HT", "th")];
+    if (hasDiscount) head.push(cell("Remise", "th"));
+    if (!noTva) head.push(cell("TVA", "th"));
+    var body = options.map(function (l) {
+      // « participant(s) » → « participant » : le prix est donné pour une seule unité.
+      var unit = (l.unit || "").replace(/\(s\)/g, "").trim();
+      var r = [{ text: l.description || "" }, cell(money(l.pu) + (unit ? " / " + unit : ""))];
+      if (hasDiscount) r.push(cell(l.discount > 0 ? fmtPercent(l.discount) : ""));
+      if (!noTva) r.push(cell(String(l.tva).replace(".", ",") + " %"));
+      return r;
+    });
+    return [
+      {
+        // Titre et tableau restent ensemble, sauf liste trop longue pour une page.
+        unbreakable: options.length <= 15,
+        margin: [0, 22, 0, 0],
+        stack: [
+          { text: "Options et variables", style: "h2", margin: [0, 0, 0, 2] },
+          {
+            text: "Facturées selon les quantités réelles, non comprises dans le total.",
+            fontSize: 9,
+            color: "#333",
+            margin: [0, 0, 0, 6],
+          },
+          {
+            table: {
+              headerRows: 1,
+              widths: ["*", 130].concat(hasDiscount ? [44] : [], noTva ? [] : [44]),
+              body: [head].concat(body),
+            },
+            layout: GRID_LAYOUT,
+          },
+        ],
+      },
+    ];
+  }
+
+  // Conditions affichées en bas de page. Les factures émises avant l'ajout de
+  // ces champs n'en ont pas : leur PDF reste identique.
+  function termsNodes(snap, isQuote) {
+    var bank = !isQuote && isTransfer(snap.paymentMethod);
+    var iban = bank ? compactIban(snap.issuer.iban) : "";
+    var rows = [
+      ["Délai de paiement", snap.paymentDelay],
+      ["Mode de paiement", snap.paymentMethod],
+      ["IBAN", iban.replace(/(.{4})(?=.)/g, "$1 ")],
+      ["BIC", iban && compactIban(snap.issuer.bic)],
+      ["Non inclus", snap.exclusions],
+      ["", snap.legalTerms],
+      ["", snap.mentions],
+    ].filter(function (r) {
+      return r[1];
+    });
+    if (!rows.length) return [];
+    var length = rows.reduce(function (n, r) {
+      return n + r[1].length;
+    }, 0);
+    return [
+      {
+        // Gardées d'un seul tenant, sauf texte trop long pour une page.
+        unbreakable: isQuote && length < 2500,
+        margin: [0, 22, 0, 0],
+        stack: (isQuote ? [{ text: "Conditions", style: "h2" }] : []).concat(
+          rows.map(function (r) {
+            return {
+              text: (r[0] ? [{ text: r[0] + " : ", bold: true }] : []).concat([normSpace(r[1])]),
+              fontSize: 9,
+              color: "#333",
+              margin: [0, 0, 0, 3],
+            };
+          })
+        ),
+      },
+    ];
+  }
+
+  function acceptanceNode() {
+    var field = function (label) {
+      return { text: label, margin: [0, 0, 0, 12] };
+    };
+    return {
+      unbreakable: true,
+      margin: [0, 24, 0, 0],
+      table: {
+        widths: ["*", "*"],
+        body: [
+          [
+            {
+              stack: [
+                { text: "Acceptation du devis", style: "h2" },
+                field("Nom et prénom :"),
+                field("Qualité :"),
+                field("Date :"),
+              ],
+            },
+            {
+              stack: [
+                { text: "Mention manuscrite « Bon pour accord », signature et cachet" },
+                { text: " ", margin: [0, 0, 0, 60] },
+              ],
+            },
+          ],
+        ],
+      },
+      layout: {
+        hLineWidth: function () {
+          return 0.5;
+        },
+        vLineWidth: function (i) {
+          return i === 1 ? 0 : 0.5;
+        },
+        hLineColor: function () {
+          return "#8a8a8a";
+        },
+        vLineColor: function () {
+          return "#8a8a8a";
+        },
+        paddingLeft: function () {
+          return 10;
+        },
+        paddingTop: function () {
+          return 8;
+        },
+      },
     };
   }
 
+  // Un devis archivé se reconnaît à son échéancier (éventuellement vide).
   function buildDocDefinition(snap, number) {
+    var isQuote = Array.isArray(snap.milestones);
     var t = computeTotalsFrom(
       snap.lines.map(function (l) {
         return Object.assign({}, l);
@@ -686,17 +1303,27 @@
     var echeance = fromIsoDate(snap.dueDate);
     var tvaApplicable = !t.noTva;
 
-    // Tableau des lignes
+    // Tableau des lignes (colonne Remise seulement si une remise est accordée)
+    var hasDiscount = t.lines.some(function (l) {
+      return l.discount > 0;
+    });
+    var hasUnit = t.lines.some(function (l) {
+      return l.unit;
+    });
     var head = [
       { text: "Description", style: "th" },
       { text: "Qté", style: "th", alignment: "right" },
       { text: "Prix unitaire", style: "th", alignment: "right" },
     ];
+    if (hasDiscount) head.push({ text: "Remise", style: "th", alignment: "right" });
     if (tvaApplicable) head.push({ text: "TVA", style: "th", alignment: "right" });
     head.push({ text: "Montant", style: "th", alignment: "right" });
 
     var body = [head];
     var pdfLines = t.lines.filter(function (l) {
+      // Au devis, les options ont leur propre tableau ; sur une facture, celles
+      // sans quantité n'ont pas été consommées.
+      if (l.option && (isQuote || !l.qty)) return false;
       return l.description || l._amount !== 0 || l.qty !== 0 || l.pu !== 0;
     });
     pdfLines.forEach(function (l) {
@@ -705,9 +1332,10 @@
       );
       var r = [
         { text: l.description || "" },
-        { text: qtyStr, alignment: "right" },
+        { text: qtyStr + (l.unit ? " " + l.unit : ""), alignment: "right" },
         { text: money(l.pu), alignment: "right" },
       ];
+      if (hasDiscount) r.push({ text: l.discount > 0 ? fmtPercent(l.discount) : "", alignment: "right" });
       if (tvaApplicable)
         r.push({ text: String(l.tva).replace(".", ",") + " %", alignment: "right" });
       r.push({ text: money(l._amount), alignment: "right" });
@@ -715,6 +1343,21 @@
     });
 
     var widths = tvaApplicable ? ["*", 34, 74, 44, 74] : ["*", 40, 90, 90];
+    if (hasUnit) widths[1] = 58;
+    if (hasDiscount) widths.splice(3, 0, 44);
+
+    var info = [
+      [isQuote ? "Numéro de devis" : "Numéro de facture", number],
+      ["Date d'émission", fmtDateLong(emission)],
+      [isQuote ? "Valable jusqu'au" : "Date d'échéance", fmtDateLong(echeance)],
+    ];
+    if (snap.quote) {
+      info.push(["Devis de référence", snap.quote.number + " du " + fmtDateLong(fromIsoDate(snap.quote.issueDate))]);
+    }
+    if (snap.servicePeriod) info.push(["Dates de la prestation", snap.servicePeriod]);
+    // Un seul des deux : le titre du devis, ou la somme due de la facture.
+    var headline = isQuote ? snap.subject || "" : money(t.total) + " dus le " + fmtDateLong(echeance);
+    if (!isQuote && snap.subject) info.push(["Objet", snap.subject]);
 
     // Totaux
     var totalsBody = [];
@@ -736,18 +1379,16 @@
     var content = [
       {
         columns: [
-          { text: "Facture", fontSize: 30, bold: true },
+          { text: isQuote ? "Devis" : INVOICE_TITLES[snap.milestoneType] || "Facture", fontSize: 30, bold: true },
           logoNode(),
         ],
       },
       { text: " ", margin: [0, 18, 0, 0] },
       {
         table: {
-          body: [
-            [{ text: "Numéro de facture", bold: true }, number],
-            [{ text: "Date d'émission", bold: true }, fmtDateLong(emission)],
-            [{ text: "Date d'échéance", bold: true }, fmtDateLong(echeance)],
-          ],
+          body: info.map(function (r) {
+            return [{ text: r[0], bold: true }, r[1]];
+          }),
         },
         layout: "noBorders",
         margin: [0, 0, 0, 20],
@@ -755,41 +1396,19 @@
       {
         columns: [
           { width: "*", stack: partyStackIssuer(snap.issuer) },
-          { width: "*", stack: partyStackClient(snap.client) },
+          { width: "*", stack: partyStackClient(snap.client, isQuote ? "Client" : "Facturer à") },
         ],
         columnGap: 24,
       },
       {
-        text: money(t.total) + " dus le " + fmtDateLong(echeance),
+        text: headline,
         fontSize: 15,
         bold: true,
         margin: [0, 26, 0, 12],
       },
       {
         table: { headerRows: 1, widths: widths, body: body },
-        layout: {
-          fillColor: function (rowIndex) {
-            return rowIndex === 0 ? "#efefef" : null;
-          },
-          hLineWidth: function () {
-            return 0.5;
-          },
-          vLineWidth: function () {
-            return 0.5;
-          },
-          hLineColor: function () {
-            return "#8a8a8a";
-          },
-          vLineColor: function () {
-            return "#8a8a8a";
-          },
-          paddingTop: function () {
-            return 5;
-          },
-          paddingBottom: function () {
-            return 5;
-          },
-        },
+        layout: GRID_LAYOUT,
       },
       {
         columns: [
@@ -809,31 +1428,34 @@
           },
         ],
       },
-      {
-        columns: [
-          { width: "*", text: "" },
-          {
-            width: "auto",
-            table: { body: [[{ text: "Montant dû", bold: true }, { text: money(t.total), bold: true }]] },
-            layout: {
-              hLineWidth: function (i) {
-                return i === 0 ? 1 : 0;
-              },
-              vLineWidth: function () {
-                return 0;
-              },
-              hLineColor: function () {
-                return "#1c1c1a";
-              },
-              paddingTop: function () {
-                return 6;
-              },
-            },
-            margin: [0, 2, 0, 0],
-          },
-        ],
-      },
     ];
+
+    if (!isQuote) {
+      content.push({
+      columns: [
+        { width: "*", text: "" },
+        {
+          width: "auto",
+          table: { body: [[{ text: "Montant dû", bold: true }, { text: money(t.total), bold: true }]] },
+          layout: {
+            hLineWidth: function (i) {
+              return i === 0 ? 1 : 0;
+            },
+            vLineWidth: function () {
+              return 0;
+            },
+            hLineColor: function () {
+              return "#1c1c1a";
+            },
+            paddingTop: function () {
+              return 6;
+            },
+          },
+          margin: [0, 2, 0, 0],
+        },
+      ],
+    });
+    }
 
     if (t.noTva) {
       content.push({
@@ -845,13 +1467,35 @@
       });
     }
 
+    if (isQuote) {
+      var options = t.lines.filter(function (l) {
+        return l.option && (l.description || l.pu);
+      });
+      content = content.concat(optionNodes(options, t.noTva, money), scheduleNodes(snap, money));
+    }
+    content = content.concat(termsNodes(snap, isQuote));
+    if (isQuote) content.push(acceptanceNode());
+
     var dd = {
       pageSize: "A4",
       pageMargins: [42, 44, 42, 54],
       defaultStyle: { fontSize: 10, color: "#1c1c1a", lineHeight: 1.25 },
-      styles: { th: { bold: true, fontSize: 10 } },
+      styles: { th: { bold: true, fontSize: 10 }, h2: { bold: true, fontSize: 12, margin: [0, 0, 0, 6] } },
       content: content,
     };
+    // Les factures émises avant l'ajout de la pagination (reconnaissables à
+    // l'absence de conditions) gardent un PDF identique à l'original.
+    if (snap.legalTerms !== undefined) {
+      dd.footer = function (page, pages) {
+        return {
+          text: number + " · Page " + page + "/" + pages,
+          alignment: "center",
+          fontSize: 8,
+          color: "#555",
+          margin: [42, 20, 42, 0],
+        };
+      };
+    }
     return dd;
   }
 
@@ -942,23 +1586,57 @@
       toast("Dates invalides : utilisez le format jj/mm/aaaa.", "error");
       return;
     }
-    var snap = collectSnapshot();
+    var isQuote = mode === "quote";
+    if (isQuote) {
+      var schedError = currentSchedule().error;
+      if (schedError) {
+        toast("Échéancier : " + schedError, "error");
+        return;
+      }
+    }
+    // Un numéro de facture est définitif : pas de facture d'options à 0 €.
+    var totals = computeTotals();
+    var hasOptions = totals.lines.some(function (l) {
+      return l.option;
+    });
+    if (!isQuote && hasOptions && !totals.total) {
+      toast("Saisissez les quantités réelles des options avant de générer la facture.", "error");
+      return;
+    }
+    if (!isQuote && isTransfer($("paymentMethod").value)) {
+      var iban = $("i_iban").value.trim();
+      if (iban && !validIban(iban)) {
+        toast("IBAN invalide : vérifiez la saisie avant de générer la facture.", "error");
+        return;
+      }
+      if (!iban && !confirm("Paiement par virement, mais aucun IBAN n'est renseigné dans « Votre entreprise ».\n\nGénérer la facture sans IBAN ?")) return;
+    }
+    var name = isQuote ? "Devis" : "Facture";
+    var body = { snapshot: collectSnapshot() };
+    if (!isQuote && linked) {
+      body.quoteSeq = linked.seq;
+      body.milestoneId = $("linkMilestone").value || null;
+    }
     generating = true;
     $("btnGenerate").disabled = true;
-    api("POST", "invoices", { snapshot: snap })
+    postDocument(isQuote ? "quotes" : "invoices", body)
       .then(function (res) {
-        S.nextSeq = res.nextSeq;
+        if (!res) return; // dépassement du devis non confirmé
+        archivedLines = linesKey(body.snapshot.lines);
+        if (isQuote) S.nextQuoteSeq = res.nextSeq;
+        else S.nextSeq = res.nextSeq;
         renderInvoiceNumber();
-        $("nextSeq").value = S.nextSeq;
+        if (!isQuote) selectQuote(null);
+        refreshState().catch(function () {});
         if (!$("historyPanel").classList.contains("hidden")) loadHistory();
-        return pdfBlob(snap, res.number).then(
+        return pdfBlob(res.snapshot, res.number).then(
           function (blob) {
-            downloadBlob(blob, "Facture_" + res.number + ".pdf");
-            toast("Facture " + res.number + " générée.");
+            downloadBlob(blob, name + "_" + res.number + ".pdf");
+            toast(name + " " + res.number + (isQuote ? " généré." : " générée."));
           },
           function (e) {
             toast(
-              "Facture " + res.number + " enregistrée mais PDF en erreur (" + errMsg(e) + ") : re-téléchargez-la depuis l'historique.",
+              name + " " + res.number + " : document enregistré mais PDF en erreur (" + errMsg(e) + "). Re-téléchargez-le depuis l'historique.",
               "error"
             );
           }
@@ -973,44 +1651,263 @@
       });
   });
 
+  // Une facture peut dépasser le devis (travaux supplémentaires), mais
+  // seulement après confirmation.
+  function postDocument(path, body) {
+    return api("POST", path, body).catch(function (e) {
+      if (e.code !== "over") throw e;
+      if (!confirm(errMsg(e) + "\n\nÉmettre la facture quand même ?")) return null;
+      return api("POST", path, Object.assign({ force: true }, body));
+    });
+  }
+
   // ---------------------------------------------------------------------------
-  // Historique des factures
+  // Lien facture -> devis
+  // ---------------------------------------------------------------------------
+  var linked = null; // devis complet (avec ses factures) relié à la facture en cours
+
+  function option(value, text, disabled) {
+    var o = document.createElement("option");
+    o.value = value;
+    o.textContent = text;
+    o.disabled = !!disabled;
+    return o;
+  }
+  function quoteLabel(q) {
+    return [q.number, q.client_name, q.subject].filter(Boolean).join(" — ");
+  }
+  function fillQuoteSelect(sel, value) {
+    sel.replaceChildren(option("", "— Aucun devis —"));
+    S.quotes.forEach(function (q) {
+      sel.appendChild(option(q.seq, quoteLabel(q)));
+    });
+    sel.value = value || "";
+  }
+  function invoiceOf(quote, milestoneId) {
+    return quote.invoices.filter(function (i) {
+      return i.milestone_id === milestoneId;
+    })[0];
+  }
+  // Les échéances déjà facturées restent visibles mais non sélectionnables.
+  function fillMilestoneSelect(sel, quote, value, exceptSeq) {
+    var ms = quote ? quote.snapshot.milestones : [];
+    var labels = milestoneLabels(ms);
+    sel.replaceChildren(option("", ms.length ? "— Aucune échéance précise —" : "—"));
+    ms.forEach(function (m, i) {
+      var inv = invoiceOf(quote, m.id);
+      var taken = inv && inv.seq !== exceptSeq;
+      sel.appendChild(option(m.id, labels[i] + (taken ? " (facturée : " + inv.number + ")" : ""), taken));
+    });
+    sel.value = value || "";
+    sel.disabled = !ms.length;
+  }
+
+  function showLinked(quote, milestoneId) {
+    linked = quote;
+    fillQuoteSelect($("linkQuote"), quote && quote.seq);
+    fillMilestoneSelect($("linkMilestone"), quote, milestoneId);
+    $("linkFill").disabled = !quote;
+  }
+  var linkRequest = 0;
+  function selectQuote(seq, milestoneId) {
+    var req = ++linkRequest;
+    if (!seq) {
+      showLinked(null);
+      return Promise.resolve();
+    }
+    // Bloque « Générer » le temps du chargement : la facture partirait sans lien.
+    $("btnGenerate").disabled = true;
+    return api("GET", "quotes/" + seq)
+      .then(function (q) {
+        if (req === linkRequest) showLinked(q, milestoneId);
+      })
+      .catch(function (e) {
+        if (req === linkRequest) showLinked(null);
+        throw e;
+      })
+      .finally(function () {
+        if (req === linkRequest) $("btnGenerate").disabled = generating;
+      });
+  }
+  function linkedMilestone() {
+    if (!linked) return null;
+    return (
+      linked.snapshot.milestones.filter(function (m) {
+        return m.id === $("linkMilestone").value;
+      })[0] || null
+    );
+  }
+
+  $("linkQuote").addEventListener("change", function () {
+    selectQuote($("linkQuote").value).catch(function (e) {
+      toast("Devis indisponible : " + errMsg(e), "error");
+    });
+  });
+  $("linkFill").addEventListener("click", function () {
+    if (confirmReplace()) fillFromQuote(false);
+  });
+
+  // Lignes du dernier document émis : déjà archivées, on peut les remplacer
+  // sans demander confirmation.
+  var archivedLines = null;
+
+  // La quantité d'une option dépend du mode affiché : elle ne compte pas ici.
+  function linesKey(lines) {
+    return JSON.stringify(
+      lines.map(function (l) {
+        return l.option ? Object.assign({}, l, { qty: 0 }) : l;
+      })
+    );
+  }
+
+  function confirmReplace() {
+    var lines = collectSnapshot().lines;
+    var filled = lines.some(function (l) {
+      return l.description || l.pu;
+    });
+    return !filled || linesKey(lines) === archivedLines || confirm("Remplacer les lignes de la facture en cours ?");
+  }
+
+  // Lignes de facture pour une échéance du devis relié :
+  // - acompte / intermédiaire : une ligne par taux de TVA, au prorata ;
+  // - solde ou devis entier : tout le devis, moins ce qui est déjà facturé ;
+  // - options : les lignes en option, dont il reste à saisir les quantités.
+  function linesFromQuote(quote, m) {
+    var snap = quote.snapshot;
+    if (m && m.type === "options") {
+      return snap.lines
+        .filter(function (l) {
+          return l.option;
+        })
+        .map(function (l) {
+          return Object.assign({}, l, { qty: null });
+        });
+    }
+    if (m && m.type !== "solde") {
+      var idx = snap.milestones.indexOf(m);
+      var item = computeSchedule(snap.milestones, snap.lines, snap.noTva).items[idx];
+      var label =
+        milestoneLabels(snap.milestones)[idx] +
+        " (" + fmtPercent(item.percent) + ") sur devis " + quote.number +
+        (snap.subject ? " — " + snap.subject : "");
+      return Object.keys(item.shares)
+        .filter(function (k) {
+          return item.shares[k] !== 0;
+        })
+        .map(function (k) {
+          return { description: label, qty: 1, pu: item.shares[k], tva: k };
+        });
+    }
+    var lines = snap.lines.filter(function (l) {
+      return !l.option && (l.description || l.qty * l.pu);
+    });
+    quote.invoices.forEach(function (inv) {
+      var byRate = htByRate(inv.snapshot.lines, inv.snapshot.noTva);
+      Object.keys(byRate).forEach(function (k) {
+        if (!byRate[k]) return;
+        lines.push({
+          description: "Déjà facturé : " + inv.number + " du " + fmtDateLong(fromIsoDate(inv.issue_date)),
+          qty: 1,
+          pu: -byRate[k],
+          tva: k,
+        });
+      });
+    });
+    return lines;
+  }
+
+  function fillFromQuote(optionsOnly) {
+    var snap = linked.snapshot;
+    var m = optionsOnly ? { type: "options" } : linkedMilestone();
+    issuer.load(snap.issuer);
+    client.load(snap.client);
+    $("devise").value = snap.currency;
+    $("tvaNonApplicable").checked = snap.noTva;
+    applyTvaVisibility();
+    ["subject", "servicePeriod", "paymentMethod", "legalTerms", "mentions"].forEach(function (f) {
+      $(f).value = snap[f] || "";
+    });
+    // Une facture se date du jour où on l'émet, pas de la date prévue au devis.
+    var today = new Date();
+    $("dateEmission").value = fmtDateInput(today);
+    $("dateEcheance").value = fmtDateInput(addMonths(today, 1));
+    $("linesBody").replaceChildren();
+    linesFromQuote(linked, m).forEach(function (l) {
+      addLine(l);
+    });
+    renderInvoiceNumber();
+    recompute();
+    if (m && m.type === "options") toast("Saisissez les quantités réelles de chaque option.");
+    if (m && m.type === "solde") {
+      var pending = snap.milestones.filter(function (x) {
+        return x !== m && x.type !== "options" && !invoiceOf(linked, x.id);
+      }).length;
+      if (pending) {
+        toast("Attention : " + pending + " étape(s) non facturée(s) sont incluses dans ce solde.", "error");
+      }
+    }
+  }
+
+  // Depuis l'historique des devis : ouvre une facture pré-remplie et reliée.
+  function invoiceFromQuote(seq, milestoneId, optionsOnly) {
+    if (!confirmReplace()) return;
+    selectQuote(seq, milestoneId)
+      .then(function () {
+        setMode("invoice");
+        persistSettings();
+        fillFromQuote(optionsOnly);
+        $("invoiceForm").scrollIntoView({ behavior: "smooth" });
+      })
+      .catch(function (e) {
+        toast("Devis indisponible : " + errMsg(e), "error");
+      });
+  }
+  // ---------------------------------------------------------------------------
+  // Historique des documents
   // ---------------------------------------------------------------------------
   var shortDateFmt = new Intl.DateTimeFormat("fr-FR");
 
+  function el(tag, props, children) {
+    var n = Object.assign(document.createElement(tag), props || {});
+    (children || []).forEach(function (c) {
+      n.append(c);
+    });
+    return n;
+  }
+  function smallButton(text, onClick, title) {
+    var b = el("button", { type: "button", className: "btn btn-sm", textContent: text, title: title || "" });
+    b.addEventListener("click", onClick);
+    return b;
+  }
+
+  var openQuoteSeq = null; // devis dont le détail est déplié
+  var historyRequest = 0;
+
   function loadHistory() {
-    var body = $("historyBody");
-    api("GET", "invoices")
-      .then(function (res) {
-        body.innerHTML = "";
-        $("historyEmpty").classList.toggle("hidden", res.invoices.length > 0);
-        res.invoices.forEach(function (inv) {
-          var tr = document.createElement("tr");
-          var cells = [
-            inv.number,
-            shortDateFmt.format(fromIsoDate(inv.issue_date)),
-            inv.client_name || "—",
-            fmtMoney(inv.total, inv.currency),
-            (inv.created_by || "").split("@")[0],
-          ];
-          cells.forEach(function (txt, i) {
-            var td = document.createElement("td");
-            td.textContent = txt;
-            if (i === 3) td.className = "num";
-            tr.appendChild(td);
-          });
-          var td = document.createElement("td");
-          var b = document.createElement("button");
-          b.type = "button";
-          b.className = "btn btn-sm";
-          b.textContent = "PDF";
-          b.title = "Re-télécharger " + inv.number;
-          b.addEventListener("click", function () {
-            redownload(inv.seq);
-          });
-          td.appendChild(b);
-          tr.appendChild(td);
-          body.appendChild(tr);
+    var req = ++historyRequest;
+    var isQuote = mode === "quote";
+    $("historyTitle").textContent = isQuote ? "Devis émis" : "Factures émises";
+    $("historyEmpty").textContent = isQuote ? "Aucun devis émis pour l'instant." : "Aucune facture émise pour l'instant.";
+    var heads = isQuote
+      ? ["Numéro", "Émis le", "Client", "Total", "Facturé", "Par", ""]
+      : ["Numéro", "Émise le", "Client", "Total", "Devis", "Par", ""];
+    $("historyHead").replaceChildren.apply(
+      $("historyHead"),
+      heads.map(function (h) {
+        return el("th", { textContent: h, className: h === "Total" ? "num" : "" });
+      })
+    );
+    return Promise.all([api("GET", "state"), api("GET", "invoices")])
+      .then(function (r) {
+        if (req !== historyRequest) return;
+        S.quotes = r[0].quotes;
+        var docs = isQuote ? S.quotes : r[1].invoices;
+        $("historyEmpty").classList.toggle("hidden", docs.length > 0);
+        $("historyBody").replaceChildren();
+        docs.forEach(function (d) {
+          var tr = isQuote ? quoteRow(d, r[1].invoices) : invoiceRow(d);
+          $("historyBody").appendChild(tr);
+          if (isQuote && d.seq === openQuoteSeq) toggleQuoteDetail(tr, d, r[1].invoices);
         });
       })
       .catch(function (e) {
@@ -1018,12 +1915,249 @@
       });
   }
 
-  function redownload(seq) {
+  function docRow(d, linkCell, buttons) {
+    return el("tr", {}, [
+      el("td", { textContent: d.number }),
+      el("td", { textContent: shortDateFmt.format(fromIsoDate(d.issue_date)) }),
+      el("td", { textContent: [d.client_name || "—", d.subject].filter(Boolean).join(" — ") }),
+      el("td", { textContent: fmtMoney(d.total, d.currency), className: "num" }),
+      el("td", {}, [linkCell]),
+      el("td", { textContent: (d.created_by || "").split("@")[0] }),
+      el("td", {}, buttons),
+    ]);
+  }
+
+  // Déplie / replie une ligne de détail sous `tr`. Renvoie la cellule à remplir.
+  function toggleDetail(tr) {
+    var next = tr.nextElementSibling;
+    if (next && next.classList.contains("detail")) {
+      next.remove();
+      return null;
+    }
+    var td = el("td", { colSpan: 7, textContent: "Chargement…" });
+    tr.after(el("tr", { className: "detail" }, [td]));
+    return td;
+  }
+
+  function saveLink(invoiceSeq, quoteSeq, milestoneId) {
+    return api("PUT", "invoices/" + invoiceSeq + "/quote", { quoteSeq: quoteSeq, milestoneId: milestoneId || null })
+      .then(function () {
+        toast(quoteSeq ? "Facture reliée au devis." : "Facture détachée du devis.");
+        // Le devis relié à la facture en cours a pu changer d'état.
+        if (linked) selectQuote(linked.seq, $("linkMilestone").value).catch(function () {});
+        return loadHistory();
+      })
+      .catch(function (e) {
+        toast("Lien impossible : " + errMsg(e), "error");
+      });
+  }
+
+  function invoiceRow(inv) {
+    var link = "—";
+    if (inv.quote_seq) {
+      link = el("button", { type: "button", className: "linklike", textContent: inv.quote_number, title: "Voir le devis" });
+      link.addEventListener("click", function () {
+        openQuoteSeq = inv.quote_seq;
+        setMode("quote");
+      });
+    }
+    var tr = docRow(inv, link, [
+      smallButton("PDF", function () {
+        redownload("invoices", inv.seq);
+      }, "Re-télécharger " + inv.number),
+      " ",
+      smallButton(inv.quote_seq ? "Modifier le lien" : "Relier", function () {
+        var td = toggleDetail(tr);
+        if (td) invoiceLinkForm(td, inv);
+      }),
+    ]);
+    return tr;
+  }
+
+  function invoiceLinkForm(td, inv) {
+    var qSel = el("select", { ariaLabel: "Devis" });
+    var mSel = el("select", { ariaLabel: "Échéance du devis" });
+    var save = smallButton("Enregistrer le lien", function () {
+      saveLink(inv.seq, Number(qSel.value) || null, mSel.value);
+    });
+    function loadMilestones(value) {
+      fillMilestoneSelect(mSel, null);
+      if (!qSel.value) return;
+      save.disabled = true;
+      var seq = qSel.value;
+      api("GET", "quotes/" + seq)
+        .then(function (q) {
+          if (qSel.value !== seq) return;
+          fillMilestoneSelect(mSel, q, value, inv.seq);
+          save.disabled = false;
+        })
+        .catch(function (e) {
+          toast("Devis indisponible : " + errMsg(e), "error");
+        });
+    }
+    fillQuoteSelect(qSel, inv.quote_seq);
+    qSel.addEventListener("change", function () {
+      save.disabled = false;
+      loadMilestones();
+    });
+    loadMilestones(inv.milestone_id);
+    td.replaceChildren(el("div", { className: "link-form" }, [qSel, mSel, save]));
+  }
+
+  function quoteRow(q, invoices) {
+    var state = q.invoice_count
+      ? fmtPercent(q.subtotal ? (q.invoiced / q.subtotal) * 100 : 0) +
+        " (" + q.invoice_count + (q.invoice_count > 1 ? " factures)" : " facture)")
+      : "—";
+    var tr = docRow(q, state, [
+      smallButton("PDF", function () {
+        redownload("quotes", q.seq);
+      }, "Re-télécharger " + q.number),
+      " ",
+      smallButton("Factures", function () {
+        toggleQuoteDetail(tr, q, invoices);
+      }, "Facturer ce devis ou voir ses factures"),
+    ]);
+    return tr;
+  }
+
+  function toggleQuoteDetail(tr, q, invoices) {
+    var td = toggleDetail(tr);
+    openQuoteSeq = td ? q.seq : null;
+    if (!td) return;
+    api("GET", "quotes/" + q.seq)
+      .then(function (quote) {
+        renderQuoteDetail(td, quote, invoices);
+      })
+      .catch(function (e) {
+        td.textContent = "Devis indisponible : " + errMsg(e);
+      });
+  }
+
+  function renderQuoteDetail(td, quote, invoices) {
+    var snap = quote.snapshot;
+    var ms = snap.milestones;
+    var labels = milestoneLabels(ms);
+    var nodes = [];
+    var invoiced = quote.invoices.reduce(function (t, i) {
+      var base = htByRate(i.snapshot.lines, i.snapshot.noTva);
+      return Object.keys(base).reduce(function (s, k) {
+        return s + base[k];
+      }, t);
+    }, 0);
+    var hasOptions = snap.lines.some(function (l) {
+      return l.option;
+    });
+
+    nodes.push(el("h3", { textContent: "Échéancier" }));
+    if (ms.length) {
+      var items = computeSchedule(ms, snap.lines, snap.noTva).items;
+      nodes.push(
+        el("ul", {}, items.map(function (it, i) {
+          var inv = invoiceOf(quote, it.m.id);
+          return el("li", {}, [
+            el("span", {
+              textContent:
+                labels[i] + (it.m.type === "options" ? "" : " (" + fmtPercent(it.percent) + ")") + ", à facturer le " +
+                shortDateFmt.format(fromIsoDate(it.m.date)),
+            }),
+            el("span", {
+              className: "num",
+              textContent:
+                it.m.type === "options"
+                  ? "Selon quantités réelles"
+                  : fmtMoney(it.ttc, quote.currency) + (snap.noTva ? "" : " TTC"),
+            }),
+            inv
+              ? el("span", { textContent: "Facturée : " + inv.number })
+              : smallButton("Facturer", function () {
+                  invoiceFromQuote(quote.seq, it.m.id);
+                }),
+          ]);
+        }))
+      );
+    } else {
+      nodes.push(
+        el("div", { className: "link-form" }, [
+          "Facturation en une seule fois.",
+        ].concat(
+          quote.subtotal - invoiced > 0.01 || !quote.invoices.length
+            ? smallButton(quote.invoices.length ? "Facturer le reste" : "Convertir en facture", function () {
+                invoiceFromQuote(quote.seq, null);
+              })
+            : []
+        ))
+      );
+    }
+
+    // Options sans étape prévue à l'échéancier : facturables à tout moment.
+    if (hasOptions && !ms.some(function (m) { return m.type === "options"; })) {
+      nodes.push(
+        el("div", { className: "link-form" }, [
+          "Options et variables, selon quantités réelles.",
+          smallButton("Facturer les options", function () {
+            invoiceFromQuote(quote.seq, null, true);
+          }),
+        ])
+      );
+    }
+
+    nodes.push(el("h3", { textContent: "Factures reliées" }));
+    nodes.push(
+      quote.invoices.length
+        ? el("ul", {}, quote.invoices.map(function (inv) {
+            var idx = ms.findIndex(function (m) {
+              return m.id === inv.milestone_id;
+            });
+            return el("li", {}, [
+              el("span", {
+                textContent:
+                  inv.number + " du " + shortDateFmt.format(fromIsoDate(inv.issue_date)) +
+                  (idx >= 0 ? " — " + labels[idx] : ""),
+              }),
+              el("span", { className: "num", textContent: fmtMoney(inv.total, inv.currency) }),
+              smallButton("PDF", function () {
+                redownload("invoices", inv.seq);
+              }),
+              smallButton("Détacher", function () {
+                if (confirm("Détacher la facture " + inv.number + " de ce devis ? La facture est conservée.")) saveLink(inv.seq, null);
+              }),
+            ]);
+          }))
+        : el("p", { className: "hint", textContent: "Aucune facture reliée." })
+    );
+
+    var free = invoices.filter(function (i) {
+      return !i.quote_seq;
+    });
+    if (free.length) {
+      var iSel = el("select", { ariaLabel: "Facture existante" });
+      iSel.appendChild(option("", "Relier une facture existante…"));
+      free.forEach(function (i) {
+        iSel.appendChild(option(i.seq, [i.number, i.client_name, fmtMoney(i.total, i.currency)].filter(Boolean).join(" — ")));
+      });
+      var mSel = el("select", { ariaLabel: "Échéance du devis" });
+      fillMilestoneSelect(mSel, quote);
+      nodes.push(
+        el("div", { className: "link-form" }, [
+          iSel,
+          mSel,
+          smallButton("Relier", function () {
+            if (iSel.value) saveLink(iSel.value, quote.seq, mSel.value);
+            else toast("Choisissez une facture à relier.", "error");
+          }),
+        ])
+      );
+    }
+    td.replaceChildren.apply(td, nodes);
+  }
+
+  function redownload(path, seq) {
     if (!ensureReady()) return;
-    api("GET", "invoices/" + seq)
-      .then(function (inv) {
-        return pdfBlob(inv.snapshot, inv.number).then(function (blob) {
-          downloadBlob(blob, "Facture_" + inv.number + ".pdf");
+    api("GET", path + "/" + seq)
+      .then(function (doc) {
+        return pdfBlob(doc.snapshot, doc.number).then(function (blob) {
+          downloadBlob(blob, (path === "quotes" ? "Devis_" : "Facture_") + doc.number + ".pdf");
         });
       })
       .catch(function (e) {
@@ -1040,12 +2174,18 @@
   // ---------------------------------------------------------------------------
   // Paramètres
   // ---------------------------------------------------------------------------
+  function showPrefix(p) {
+    document.querySelectorAll(".prefix-hint").forEach(function (n) {
+      n.textContent = p;
+    });
+  }
   $("toggleSettings").addEventListener("click", function () {
     $("settingsPanel").classList.toggle("hidden");
   });
   $("saveSettings").addEventListener("click", function () {
     var n = parseInt($("nextSeq").value, 10);
-    if (isNaN(n) || n < 1) {
+    var nq = parseInt($("nextQuoteSeq").value, 10);
+    if (isNaN(n) || n < 1 || isNaN(nq) || nq < 1) {
       toast("Numéro de séquence invalide.", "error");
       return;
     }
@@ -1065,21 +2205,29 @@
         })
       );
     }
+    if (nq !== S.nextQuoteSeq) {
+      jobs.push(
+        api("PUT", "counter/quotes", { nextSeq: nq }).then(function (r) {
+          S.nextQuoteSeq = r.nextSeq;
+        })
+      );
+    }
     Promise.all(jobs)
       .then(function () {
         $("numPrefix").value = S.prefix;
-        $("prefixHint").textContent = S.prefix;
+        showPrefix(S.prefix);
         renderInvoiceNumber();
         $("settingsPanel").classList.add("hidden");
         if (jobs.length) toast("Paramètres enregistrés pour tout le monde.");
       })
       .catch(function (e) {
         $("nextSeq").value = S.nextSeq;
+        $("nextQuoteSeq").value = S.nextQuoteSeq;
         toast(errMsg(e), "error");
       });
   });
   $("numPrefix").addEventListener("input", function () {
-    $("prefixHint").textContent = normPrefix($("numPrefix").value);
+    showPrefix(normPrefix($("numPrefix").value));
   });
 
   // Import des données de l'ancienne version locale (fichier JSON exporté).
@@ -1126,6 +2274,10 @@
     renderInvoiceNumber();
   });
 
+  Object.keys(DEFAULT_TERMS).forEach(function (f) {
+    $(f).addEventListener("change", persistSettings);
+  });
+
   $("addLine").addEventListener("click", function () {
     addLine();
   });
@@ -1144,9 +2296,11 @@
     issuer.setList(st.issuers);
     client.setList(st.clients);
     if (document.activeElement !== $("nextSeq")) $("nextSeq").value = S.nextSeq;
+    if (document.activeElement !== $("nextQuoteSeq")) $("nextQuoteSeq").value = S.nextQuoteSeq;
+    if (document.activeElement !== $("linkQuote")) fillQuoteSelect($("linkQuote"), linked && linked.seq);
     if (document.activeElement !== $("numPrefix")) {
       $("numPrefix").value = S.prefix;
-      $("prefixHint").textContent = S.prefix;
+      showPrefix(S.prefix);
     }
     $("currentUser").textContent = S.user;
     renderLogo();
@@ -1176,7 +2330,13 @@
     if (p.devise) $("devise").value = p.devise;
     $("tvaNonApplicable").checked = !!p.tvaNonApplicable;
 
+    Object.keys(DEFAULT_TERMS).forEach(function (f) {
+      $(f).value = p.terms && p.terms[f] != null ? p.terms[f] : DEFAULT_TERMS[f];
+    });
+
+    mode = p.mode === "quote" ? "quote" : "invoice"; // avant tout persistSettings()
     applyState(st);
+    showLinked(null);
     issuer.refreshOptions(p.issuerId || "");
     client.refreshOptions(p.clientId || "");
     if (issuer.selectEl.value) issuer.selectEl.dispatchEvent(new Event("change"));
@@ -1184,7 +2344,7 @@
 
     applyTvaVisibility();
     addLine();
-    recompute();
+    setMode(mode);
     document.body.classList.remove("loading");
   }
 

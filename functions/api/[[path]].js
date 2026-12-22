@@ -1,17 +1,22 @@
-// API partagée du générateur de factures (Cloudflare Pages Functions + D1).
+// API partagée du générateur de devis et factures (Cloudflare Pages Functions + D1).
 // L'utilisateur authentifié est fourni par _middleware.js (context.data.user).
 
 const MAX_LOGO_CHARS = 1_500_000; // D1 limite une valeur à ~2 Mo
 const MAX_PARTY_CHARS = 20_000;
 const MAX_SNAPSHOT_CHARS = 200_000;
-const ISSUER_FIELDS = ["raisonSociale", "rue", "cp", "ville", "pays", "formeJuridique", "capital", "siren", "siret", "rcs"];
-const CLIENT_FIELDS = ["raisonSociale", "nomPrenom", "adresse", "telephone", "email"];
+const ISSUER_FIELDS = ["raisonSociale", "rue", "cp", "ville", "pays", "formeJuridique", "capital", "siren", "siret", "rcs", "tvaIntra", "email", "telephone", "iban", "bic"];
+const CLIENT_FIELDS = ["raisonSociale", "nomPrenom", "adresse", "telephone", "email", "siren"];
 const CURRENCIES = ["EUR", "USD", "GBP", "CHF"];
+// Textes libres communs aux deux documents, puis propres à chacun.
+const COMMON_TEXTS = ["subject", "servicePeriod", "paymentMethod", "legalTerms", "mentions"];
+const QUOTE_TEXTS = ["exclusions", "paymentDelay"];
+const MILESTONE_TYPES = ["acompte", "intermediaire", "solde", "options"];
 
 class HttpError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -50,18 +55,56 @@ function num(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
-// Valide le contenu d'une facture et recalcule les totaux côté serveur.
-function cleanSnapshot(s) {
-  if (!s || typeof s !== "object") throw new HttpError(400, "Facture manquante");
+// Échéancier d'un devis : un acompte et un solde au plus, autant de
+// facturations intermédiaires que voulu. `mode` : pourcentage du total HT,
+// montant HT, ou (solde uniquement) tout ce qui reste. Les étapes « options »
+// n'ont pas de montant : il dépend des quantités réelles, hors total du devis.
+function cleanMilestones(list) {
+  const seen = new Set();
+  const count = { acompte: 0, intermediaire: 0, solde: 0, options: 0 };
+  return (Array.isArray(list) ? list : []).slice(0, 50).map((m) => {
+    if (!m || !MILESTONE_TYPES.includes(m.type)) throw new HttpError(400, "Type d'échéance invalide");
+    const id = String(m.id || "");
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || seen.has(id)) throw new HttpError(400, "Échéance invalide");
+    seen.add(id);
+    count[m.type]++;
+    if ((m.type === "acompte" || m.type === "solde") && count[m.type] > 1) {
+      throw new HttpError(400, "Un seul acompte et un seul solde sont possibles par devis");
+    }
+    if (!isIsoDate(m.date)) throw new HttpError(400, "Date de facturation invalide dans l'échéancier");
+    if (m.type === "options") return { id, type: m.type, date: m.date, mode: "usage", value: 0 };
+    if (m.mode === "rest" && m.type === "solde") return { id, type: m.type, date: m.date, mode: "rest", value: 0 };
+    if (m.mode !== "percent" && m.mode !== "amount") throw new HttpError(400, "Échéance invalide");
+    const value = num(m.value);
+    if (value <= 0 || (m.mode === "percent" && value > 100)) {
+      throw new HttpError(400, "Montant ou pourcentage invalide dans l'échéancier");
+    }
+    return { id, type: m.type, date: m.date, mode: m.mode, value };
+  });
+}
+
+// Part HT d'une facture qui correspond aux options du devis (en plus du devis).
+function optionsSubtotal(lines) {
+  return lines.reduce((s, l) => s + (l.option ? l.qty * l.pu * (1 - l.discount / 100) : 0), 0);
+}
+
+// Valide le contenu d'un document et recalcule les totaux côté serveur.
+function cleanSnapshot(s, kind) {
+  if (!s || typeof s !== "object") throw new HttpError(400, "Document manquant");
   if (!isIsoDate(s.issueDate) || !isIsoDate(s.dueDate)) throw new HttpError(400, "Dates invalides");
   const currency = CURRENCIES.includes(s.currency) ? s.currency : "EUR";
   const noTva = !!s.noTva;
   const lines = (Array.isArray(s.lines) ? s.lines : []).slice(0, 500).map((l) => ({
     description: String((l && l.description) || "").slice(0, 2000),
     qty: num(l && l.qty),
+    unit: String((l && l.unit) || "").slice(0, 30),
     pu: num(l && l.pu),
+    discount: Math.min(100, Math.max(0, num(l && l.discount))),
     tva: num(l && l.tva),
+    ...(l && l.option ? { option: true } : {}),
   }));
+  // Sur un devis, une option n'a qu'un prix unitaire : elle ne compte pas dans le total.
+  if (kind === "quote") lines.forEach((l) => l.option && (l.qty = 0));
   const snapshot = {
     issueDate: s.issueDate,
     dueDate: s.dueDate,
@@ -71,11 +114,20 @@ function cleanSnapshot(s) {
     client: cleanParty("client", s.client),
     lines,
   };
+  COMMON_TEXTS.concat(kind === "quote" ? QUOTE_TEXTS : []).forEach((f) => {
+    snapshot[f] = String(s[f] || "").trim().slice(0, 5000);
+  });
+  if (kind === "quote") {
+    snapshot.milestones = cleanMilestones(s.milestones);
+    if (snapshot.milestones.some((m) => m.type === "options") && !lines.some((l) => l.option)) {
+      throw new HttpError(400, "L'échéancier prévoit des options, mais aucune ligne n'est en option");
+    }
+  }
 
   let subtotal = 0;
   let tvaTotal = 0;
   lines.forEach((l) => {
-    const amt = l.qty * l.pu;
+    const amt = l.qty * l.pu * (1 - l.discount / 100);
     subtotal += amt;
     if (!noTva && l.tva > 0) tvaTotal += amt * (l.tva / 100);
   });
@@ -114,8 +166,10 @@ async function upsertParty(db, id, kind, data, user) {
 }
 
 async function getState(db, user) {
-  const [counter, parties, prefix, logo] = await Promise.all([
+  const [counter, quoteCounter, quotes, parties, prefix, logo] = await Promise.all([
     db.prepare("SELECT next_seq FROM counter WHERE id = 1").first(),
+    db.prepare("SELECT next_seq FROM quote_counter WHERE id = 1").first(),
+    listQuotes(db),
     db.prepare("SELECT id, kind, data FROM parties ORDER BY rowid").all(),
     getSetting(db, "prefix", "WAK"),
     getSetting(db, "logo", null),
@@ -126,14 +180,138 @@ async function getState(db, user) {
     const item = Object.assign({ id: r.id }, JSON.parse(r.data));
     (r.kind === "issuer" ? issuers : clients).push(item);
   });
-  return { user, nextSeq: counter.next_seq, prefix, logo, issuers, clients };
+  return { user, nextSeq: counter.next_seq, nextQuoteSeq: quoteCounter.next_seq, quotes, prefix, logo, issuers, clients };
+}
+
+async function listQuotes(db) {
+  const { results } = await db
+    .prepare(
+      `SELECT q.seq, q.number, q.issue_date, q.valid_until, q.subject, q.issuer_name, q.client_name,
+              q.currency, q.subtotal, q.tva_total, q.total, q.created_at, q.created_by,
+              COUNT(i.seq) AS invoice_count,
+              COALESCE(SUM(i.subtotal - COALESCE((
+                SELECT SUM(json_extract(l.value, '$.qty') * json_extract(l.value, '$.pu')
+                           * (1 - json_extract(l.value, '$.discount') / 100.0))
+                FROM json_each(i.snapshot, '$.lines') l WHERE json_extract(l.value, '$.option')
+              ), 0)), 0) AS invoiced -- hors options
+       FROM quotes q LEFT JOIN invoices i ON i.quote_seq = q.seq
+       GROUP BY q.seq ORDER BY q.seq DESC`
+    )
+    .all();
+  return results;
+}
+
+// Devis complet avec les factures qui lui sont reliées.
+async function getQuote(db, seq) {
+  const row = await db.prepare("SELECT * FROM quotes WHERE seq = ?").bind(seq).first();
+  if (!row) throw new HttpError(404, "Devis introuvable");
+  row.snapshot = JSON.parse(row.snapshot);
+  const { results } = await db
+    .prepare(
+      `SELECT seq, number, issue_date, subtotal, total, currency, milestone_id, snapshot
+       FROM invoices WHERE quote_seq = ? ORDER BY seq`
+    )
+    .bind(seq)
+    .all();
+  row.invoices = results.map((i) => Object.assign(i, { snapshot: JSON.parse(i.snapshot) }));
+  return row;
+}
+
+// Même principe que les factures : numéro et enregistrement dans une seule
+// transaction. Format : PRÉFIXE-D-AAAA-xxxx.
+async function createQuote(db, body, user) {
+  const { snapshot, subtotal, tvaTotal, total } = cleanSnapshot(body && body.snapshot, "quote");
+  const snapJson = JSON.stringify(snapshot);
+  if (snapJson.length > MAX_SNAPSHOT_CHARS) throw new HttpError(413, "Devis trop volumineux");
+  const [inserted] = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO quotes (seq, number, issue_date, valid_until, subject, issuer_name, client_name,
+                             currency, subtotal, tva_total, total, snapshot, created_by)
+         SELECT c.next_seq,
+                COALESCE((SELECT json_extract(value, '$') FROM settings WHERE key = 'prefix'), 'WAK')
+                  || '-D-' || ?1 || '-' || printf('%04d', c.next_seq),
+                ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+         FROM quote_counter c WHERE c.id = 1
+         RETURNING seq, number, created_at`
+      )
+      .bind(
+        snapshot.issueDate.slice(0, 4),
+        snapshot.issueDate,
+        snapshot.dueDate,
+        snapshot.subject || null,
+        snapshot.issuer.raisonSociale || null,
+        snapshot.client.raisonSociale || snapshot.client.nomPrenom || null,
+        snapshot.currency,
+        subtotal,
+        tvaTotal,
+        total,
+        snapJson,
+        user
+      ),
+    db.prepare("UPDATE quote_counter SET next_seq = next_seq + 1 WHERE id = 1"),
+  ]);
+  const row = inserted.results[0];
+  return { seq: row.seq, number: row.number, createdAt: row.created_at, nextSeq: row.seq + 1, snapshot };
+}
+
+// Vérifie qu'une facture peut être reliée à ce devis (et à cette échéance).
+async function checkLink(db, quoteSeq, milestoneId, invoice, exceptSeq) {
+  const quote = await getQuote(db, parseInt(quoteSeq, 10));
+  if (quote.currency !== invoice.currency || quote.snapshot.noTva !== invoice.noTva) {
+    throw new HttpError(409, "La facture et le devis " + quote.number + " n'ont pas la même devise ou le même régime de TVA.");
+  }
+  let milestone = null;
+  if (milestoneId) {
+    milestone = quote.snapshot.milestones.find((m) => m.id === milestoneId);
+    if (!milestone) throw new HttpError(400, "Échéance introuvable dans le devis " + quote.number);
+    const taken = quote.invoices.find((i) => i.milestone_id === milestoneId && i.seq !== exceptSeq);
+    if (taken) {
+      throw new HttpError(409, "Cette échéance est déjà reliée à la facture " + taken.number + ". Détachez-la d'abord si elle a été annulée.");
+    }
+  }
+  return { quote, milestone };
+}
+
+// Relie, déplace ou détache une facture déjà émise. Le contenu archivé de la
+// facture n'est pas modifié : son PDF reste identique à celui envoyé au client.
+async function linkInvoice(db, seq, body) {
+  const inv = await db.prepare("SELECT seq, currency, snapshot FROM invoices WHERE seq = ?").bind(seq).first();
+  if (!inv) throw new HttpError(404, "Facture introuvable");
+  const quoteSeq = (body && body.quoteSeq) || null;
+  const milestoneId = (quoteSeq && body.milestoneId) || null;
+  if (quoteSeq) {
+    const noTva = !!JSON.parse(inv.snapshot).noTva;
+    await checkLink(db, quoteSeq, milestoneId, { currency: inv.currency, noTva }, inv.seq);
+  }
+  await db
+    .prepare("UPDATE invoices SET quote_seq = ?, milestone_id = ? WHERE seq = ?")
+    .bind(quoteSeq ? parseInt(quoteSeq, 10) : null, milestoneId, seq)
+    .run();
+  return { ok: true };
 }
 
 // Attribue le prochain numéro et enregistre la facture en une seule
 // transaction : deux personnes qui génèrent en même temps obtiennent
 // forcément deux numéros différents, sans trou.
 async function createInvoice(db, body, user) {
-  const { snapshot, subtotal, tvaTotal, total } = cleanSnapshot(body && body.snapshot);
+  const { snapshot, subtotal, tvaTotal, total } = cleanSnapshot(body && body.snapshot, "invoice");
+  let quoteSeq = null;
+  let milestoneId = null;
+  if (body.quoteSeq) {
+    const { quote, milestone } = await checkLink(db, body.quoteSeq, body.milestoneId, snapshot);
+    const already = quote.invoices.reduce((s, i) => s + i.subtotal - optionsSubtotal(i.snapshot.lines), 0);
+    const added = subtotal - optionsSubtotal(snapshot.lines);
+    if (!body.force && added > 0 && already + added > quote.subtotal + 0.05) {
+      throw new HttpError(409, "Avec cette facture, le total facturé dépasse le montant du devis " + quote.number + ".", "over");
+    }
+    quoteSeq = quote.seq;
+    snapshot.quote = { number: quote.number, issueDate: quote.issue_date };
+    if (milestone) {
+      milestoneId = milestone.id;
+      snapshot.milestoneType = milestone.type;
+    }
+  }
   const snapJson = JSON.stringify(snapshot);
   if (snapJson.length > MAX_SNAPSHOT_CHARS) throw new HttpError(413, "Facture trop volumineuse");
   const year = snapshot.issueDate.slice(0, 4);
@@ -142,11 +320,12 @@ async function createInvoice(db, body, user) {
     db
       .prepare(
         `INSERT INTO invoices (seq, number, issue_date, due_date, issuer_name, client_name,
-                               currency, subtotal, tva_total, total, snapshot, created_by)
+                               currency, subtotal, tva_total, total, snapshot, created_by,
+                               quote_seq, milestone_id)
          SELECT c.next_seq,
                 COALESCE((SELECT json_extract(value, '$') FROM settings WHERE key = 'prefix'), 'WAK')
                   || '-' || ?1 || '-' || printf('%04d', c.next_seq),
-                ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+                ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
          FROM counter c WHERE c.id = 1
          RETURNING seq, number, created_at`
       )
@@ -161,22 +340,26 @@ async function createInvoice(db, body, user) {
         tvaTotal,
         total,
         snapJson,
-        user
+        user,
+        quoteSeq,
+        milestoneId
       ),
     db.prepare("UPDATE counter SET next_seq = next_seq + 1 WHERE id = 1"),
   ]);
   const row = inserted.results[0];
-  return { seq: row.seq, number: row.number, createdAt: row.created_at, nextSeq: row.seq + 1 };
+  return { seq: row.seq, number: row.number, createdAt: row.created_at, nextSeq: row.seq + 1, snapshot };
 }
 
-async function setCounter(db, body) {
+async function setCounter(db, body, kind) {
+  const [counter, table, label] =
+    kind === "quote" ? ["quote_counter", "quotes", "le devis"] : ["counter", "invoices", "la facture"];
   const n = parseInt(body && body.nextSeq, 10);
   if (!Number.isInteger(n) || n < 1) throw new HttpError(400, "Numéro de séquence invalide");
-  const max = await db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM invoices").first();
+  const max = await db.prepare(`SELECT COALESCE(MAX(seq), 0) AS m FROM ${table}`).first();
   if (n <= max.m) {
-    throw new HttpError(409, "Le numéro " + n + " est déjà utilisé : la facture n°" + max.m + " existe déjà.");
+    throw new HttpError(409, "Le numéro " + n + " est déjà utilisé : " + label + " n°" + max.m + " existe déjà.");
   }
-  await db.prepare("UPDATE counter SET next_seq = ? WHERE id = 1").bind(n).run();
+  await db.prepare(`UPDATE ${counter} SET next_seq = ? WHERE id = 1`).bind(n).run();
   return { nextSeq: n };
 }
 
@@ -213,11 +396,13 @@ async function putLogo(db, logo, user) {
 async function route(request, env, user, segs) {
   const db = env.DB;
   const m = request.method;
-  const [a, b] = segs;
+  const [a, b, c] = segs;
 
   if (a === "state" && m === "GET") return json(await getState(db, user));
 
-  if (a === "counter" && m === "PUT") return json(await setCounter(db, await readJson(request)));
+  if (a === "counter" && m === "PUT") {
+    return json(await setCounter(db, await readJson(request), b === "quotes" ? "quote" : "invoice"));
+  }
 
   if (a === "settings" && b === "prefix" && m === "PUT") {
     const body = await readJson(request);
@@ -244,20 +429,27 @@ async function route(request, env, user, segs) {
   if (a === "invoices" && !b && m === "GET") {
     const { results } = await db
       .prepare(
-        `SELECT seq, number, issue_date, due_date, issuer_name, client_name, currency,
-                subtotal, tva_total, total, created_at, created_by
-         FROM invoices ORDER BY seq DESC`
+        `SELECT i.seq, i.number, i.issue_date, i.due_date, i.issuer_name, i.client_name, i.currency,
+                i.subtotal, i.tva_total, i.total, i.created_at, i.created_by,
+                i.quote_seq, i.milestone_id, q.number AS quote_number
+         FROM invoices i LEFT JOIN quotes q ON q.seq = i.quote_seq ORDER BY i.seq DESC`
       )
       .all();
     return json({ invoices: results });
   }
   if (a === "invoices" && !b && m === "POST") return json(await createInvoice(db, await readJson(request), user), 201);
-  if (a === "invoices" && b && m === "GET") {
+  if (a === "invoices" && b && c === "quote" && m === "PUT") {
+    return json(await linkInvoice(db, parseInt(b, 10), await readJson(request)));
+  }
+  if (a === "invoices" && b && !c && m === "GET") {
     const row = await db.prepare("SELECT * FROM invoices WHERE seq = ?").bind(parseInt(b, 10)).first();
     if (!row) throw new HttpError(404, "Facture introuvable");
     row.snapshot = JSON.parse(row.snapshot);
     return json(row);
   }
+
+  if (a === "quotes" && !b && m === "POST") return json(await createQuote(db, await readJson(request), user), 201);
+  if (a === "quotes" && b && m === "GET") return json(await getQuote(db, parseInt(b, 10)));
 
   if (a === "import" && m === "POST") return json(await importLocal(db, await readJson(request), user));
 
@@ -270,7 +462,10 @@ export async function onRequest(context) {
   try {
     return await route(request, env, data.user, segs);
   } catch (e) {
-    if (e instanceof HttpError) return json({ error: e.message }, e.status);
+    if (e instanceof HttpError) return json({ error: e.message, code: e.code }, e.status);
+    if (/UNIQUE constraint failed: invoices\.quote_seq/.test(String(e && e.message))) {
+      return json({ error: "Cette échéance vient d'être facturée par quelqu'un d'autre." }, 409);
+    }
     throw e;
   }
 }

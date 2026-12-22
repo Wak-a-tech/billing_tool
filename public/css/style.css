@@ -34,7 +34,20 @@ body {
   display: flex; align-items: center; justify-content: space-between;
   margin-bottom: 20px;
 }
-.page-head h1 { font-size: 22px; margin: 0; letter-spacing: -0.01em; }
+
+/* Choix devis / facture */
+.mode-switch {
+  display: inline-flex; padding: 4px; gap: 4px;
+  background: rgba(0, 0, 0, 0.06); border-radius: 12px;
+}
+.mode-switch button {
+  font: inherit; font-size: 17px; font-weight: 700; letter-spacing: -0.01em;
+  padding: 8px 22px; border: none; border-radius: 9px;
+  background: transparent; color: var(--ink-soft); cursor: pointer;
+}
+.mode-switch button[aria-pressed="true"] { background: #fff; color: var(--ink); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.14); }
+.mode-switch button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+body[data-mode="invoice"] .only-quote, body[data-mode="quote"] .only-invoice { display: none; }
 
 .card {
   background: var(--card-bg);
@@ -70,6 +83,16 @@ body.loading .sheet > form, body.loading .settings-card, body.loading .history-c
 .history td:nth-child(3) { white-space: normal; }
 .history .num { text-align: right; }
 .history td:last-child { text-align: right; }
+.history tr.detail > td { white-space: normal; text-align: left; background: rgba(255, 255, 255, 0.6); padding: 14px 16px; }
+.history tr.detail h3 { font-size: 13px; margin: 12px 0 4px; }
+.history tr.detail h3:first-child { margin-top: 0; }
+.history tr.detail ul { list-style: none; margin: 0; padding: 0; }
+.history tr.detail li { display: flex; align-items: center; gap: 12px; padding: 5px 0; border-bottom: 1px solid rgba(0, 0, 0, 0.05); }
+.history tr.detail li > span:first-child { flex: 1 1 auto; }
+.link-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
+.link-form select { font: inherit; font-size: 14px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: #fff; max-width: 100%; }
+.linklike { font: inherit; border: none; background: none; padding: 0; color: var(--accent); cursor: pointer; }
+.linklike:hover { text-decoration: underline; }
 .invoice-card { display: flex; flex-direction: column; gap: 22px; }
 
 .row { display: flex; gap: 22px; }
@@ -138,12 +161,14 @@ code { background: rgba(0,0,0,0.06); padding: 1px 5px; border-radius: 4px; }
 .lines { display: flex; flex-direction: column; gap: 6px; }
 .lines-head, .line-row {
   display: grid;
-  grid-template-columns: 1fr 90px 120px 110px 120px 34px;
+  grid-template-columns: 1fr 76px 88px 108px 78px 88px 116px 30px;
   gap: 10px;
   align-items: center;
 }
 .lines-head { font-size: 11px; font-weight: 700; color: var(--ink-soft); text-transform: uppercase; letter-spacing: 0.04em; padding: 0 2px; }
-.lines.no-tva .lines-head, .lines.no-tva .line-row { grid-template-columns: 1fr 90px 120px 120px 34px; }
+.lines.no-tva .lines-head, .lines.no-tva .line-row { grid-template-columns: 1fr 76px 88px 108px 78px 116px 30px; }
+body[data-mode="quote"] .lines-head, body[data-mode="quote"] .line-row { grid-template-columns: 1fr 76px 88px 108px 78px 88px 52px 116px 30px; }
+body[data-mode="quote"] .lines.no-tva .lines-head, body[data-mode="quote"] .lines.no-tva .line-row { grid-template-columns: 1fr 76px 88px 108px 78px 52px 116px 30px; }
 .lines.no-tva .tva-col, .lines.no-tva .line-row .tva-cell { display: none; }
 
 .line-row input, .line-row select {
@@ -151,6 +176,11 @@ code { background: rgba(0,0,0,0.06); padding: 1px 5px; border-radius: 4px; }
   border: 1px solid var(--line); border-radius: 8px;
   background: rgba(255, 255, 255, 0.92); width: 100%;
 }
+.line-row input:disabled { opacity: 0.45; }
+.line-row .opt-cell { text-align: center; }
+.line-row .opt-cell input { width: 18px; height: 18px; margin: 0; padding: 0; vertical-align: middle; }
+.line-row .opt-cell span { display: none; }
+.line-row.is-option .desc-cell { border-left: 3px solid var(--accent); }
 .line-row .amount { font-variant-numeric: tabular-nums; text-align: right; font-weight: 600; padding: 8px 4px; }
 .line-del {
   border: none; background: transparent; cursor: pointer;
@@ -162,6 +192,27 @@ code { background: rgba(0,0,0,0.06); padding: 1px 5px; border-radius: 4px; }
   align-self: flex-start; margin-top: 6px;
   background: rgba(255, 255, 255, 0.7);
 }
+
+/* Échéancier */
+.ms-head, .ms-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) 130px 90px 100px 120px 120px 30px;
+  gap: 10px; align-items: center;
+}
+.ms-head { font-size: 11px; font-weight: 700; color: var(--ink-soft); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 6px; }
+.ms-row { margin-bottom: 6px; font-size: 14px; }
+.ms-row input, .ms-row select {
+  font: inherit; font-size: 14px; padding: 8px 9px; width: 100%;
+  border: 1px solid var(--line); border-radius: 8px; background: rgba(255, 255, 255, 0.92);
+}
+.ms-row input:disabled { opacity: 0.45; }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
+.no-tva-ms .ms-ttc { visibility: hidden; }
+.ms-status { font-size: 13px; margin: 8px 0 12px; color: var(--ink-soft); }
+.ms-status.bad { color: #a32020; font-weight: 600; }
+.with-button { display: flex; gap: 8px; }
+.with-button select { flex: 1 1 auto; min-width: 0; }
+.with-button .btn { flex: 0 0 auto; }
 
 /* Totaux */
 .totals {
@@ -294,6 +345,14 @@ code { background: rgba(0,0,0,0.06); padding: 1px 5px; border-radius: 4px; }
   .row { flex-direction: column; }
   .col-logo { align-items: flex-start; }
   .lines-head { display: none; }
-  .lines .line-row, .lines.no-tva .line-row { grid-template-columns: 1fr 1fr; }
+  .lines .line-row, .lines.no-tva .line-row,
+  body[data-mode="quote"] .lines .line-row, body[data-mode="quote"] .lines.no-tva .line-row { grid-template-columns: 1fr 1fr; }
+  .line-row .opt-cell { text-align: left; font-size: 14px; }
+  .line-row .opt-cell span { display: inline; margin-left: 6px; }
+  .line-row .desc-cell { grid-column: 1 / -1; }
+  .page-head { flex-wrap: wrap; gap: 12px; }
+  .settings-card .row-inline { flex-wrap: wrap; }
+  .ms-head { display: none; }
+  .ms-row { grid-template-columns: 1fr 1fr; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
   .line-row .amount { text-align: left; }
 }
